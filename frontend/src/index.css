@@ -9,9 +9,9 @@
 :root {
   /* 纸面层级 */
   --paper: #f6f3ec; /* 宣纸底 */
-  --paper-2: #efebe2; /* 次级纸面（侧栏、轨道） */
-  --paper-3: #e4dfd3; /* 进度轨道 / 悬停底 */
-  --surface: #fffdf8; /* 浮起纸面（下拉、输入框） */
+  --paper-2: #efebe2; /* 次级纸面（侧栏、表头、轨道） */
+  --paper-3: #e4dfd3; /* 进度轨道 / 悬停底 / 代码行内底 */
+  --surface: #fffdf8; /* 浮起纸面（卡片、弹窗、输入框） */
 
   /* 墨色层级（禁止纯黑） */
   --ink: #1c1a16;
@@ -27,11 +27,18 @@
   --vermilion-ink: #9c2f1d;
   --vermilion-soft: rgba(194, 64, 42, 0.09);
 
-  /* 语义辅助色 */
-  --celadon: #3d6b5c; /* 青瓷：已完成 / 免费 */
-  --celadon-soft: rgba(61, 107, 92, 0.1);
-  --ochre: #9a6b22; /* 赭石：未购 / 警示 */
-  --ochre-soft: rgba(154, 107, 34, 0.11);
+  /* 传统矿物语义辅助色 */
+  --celadon: #366656; /* 青瓷：已完成 / 免费 / 通过 / 已同步 */
+  --celadon-soft: rgba(54, 102, 86, 0.1);
+  --ochre: #95641c; /* 赭石：未购 / 警示 / 拒答 / 进行中 */
+  --ochre-soft: rgba(149, 100, 28, 0.11);
+  --mineral: #36526d; /* 花青：私有笔记 / 错题本 / 检索透视 */
+  --mineral-soft: rgba(54, 82, 109, 0.1);
+  --crimson: #ad2b2b; /* 胭脂：失败 / 删除 / 错误 */
+  --crimson-soft: rgba(173, 43, 43, 0.1);
+
+  /* 遮罩 */
+  --scrim: rgba(28, 26, 22, 0.36);
 
   /* 字体 */
   --font-serif: "Newsreader", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong",
@@ -41,33 +48,41 @@
   --font-mono: "IBM Plex Mono", "JetBrains Mono", Consolas, monospace;
 
   /* z-index 语义阶梯（禁止魔术数字） */
-  --z-grain: 20;
-  --z-sticky: 40;
+  --z-grain: 10;
+  --z-sticky: 30;
+  --z-drawer: 40;
   --z-dropdown: 50;
-  --z-toast: 60;
+  --z-modal: 60;
+  --z-toast: 70;
 }
 
 .dark {
   --paper: #131210;
   --paper-2: #1b1916;
   --paper-3: #27241f;
-  --surface: #1d1b17;
+  --surface: #1e1c18;
 
   --ink: #efebe2;
   --ink-2: #bdb7aa;
-  --ink-3: #8e887b;
+  --ink-3: #928c7f;
 
   --line: rgba(239, 235, 226, 0.12);
   --line-strong: rgba(239, 235, 226, 0.24);
 
   --vermilion: #e2684f;
   --vermilion-ink: #f08c76;
-  --vermilion-soft: rgba(226, 104, 79, 0.14);
+  --vermilion-soft: rgba(226, 104, 79, 0.15);
 
   --celadon: #6fa592;
-  --celadon-soft: rgba(111, 165, 146, 0.14);
-  --ochre: #d0a255;
-  --ochre-soft: rgba(208, 162, 85, 0.14);
+  --celadon-soft: rgba(111, 165, 146, 0.15);
+  --ochre: #d5a758;
+  --ochre-soft: rgba(213, 167, 88, 0.15);
+  --mineral: #82a4c6;
+  --mineral-soft: rgba(130, 164, 198, 0.15);
+  --crimson: #e37171;
+  --crimson-soft: rgba(227, 113, 113, 0.15);
+
+  --scrim: rgba(0, 0, 0, 0.58);
 }
 
 /* 把语义变量暴露成 Tailwind 工具类：bg-paper / text-ink / border-line … */
@@ -91,6 +106,11 @@
   --color-celadon-soft: var(--celadon-soft);
   --color-ochre: var(--ochre);
   --color-ochre-soft: var(--ochre-soft);
+  --color-mineral: var(--mineral);
+  --color-mineral-soft: var(--mineral-soft);
+  --color-crimson: var(--crimson);
+  --color-crimson-soft: var(--crimson-soft);
+  --color-scrim: var(--scrim);
 
   --font-serif: var(--font-serif);
   --font-sans: var(--font-sans);
@@ -136,14 +156,14 @@ body::before {
   inset: 0;
   z-index: var(--z-grain);
   pointer-events: none;
-  opacity: 0.04;
+  opacity: 0.035;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
 /* 细滚动条 */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -160,7 +180,7 @@ body::before {
 }
 
 /* =========================================================
-   入场动效：指数缓动，单次编排，拒绝弹跳
+   入场与浮层动效：指数缓动，克制编排，拒绝弹跳
    ========================================================= */
 @keyframes rise {
   from {
@@ -173,17 +193,60 @@ body::before {
   }
 }
 
+@keyframes modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes drawer-in-right {
+  from {
+    opacity: 0.4;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes drawer-in-left {
+  from {
+    opacity: 0.4;
+    transform: translateX(-24px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 .reveal {
-  animation: rise 0.7s cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: rise 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 .reveal-1 {
-  animation-delay: 70ms;
+  animation-delay: 60ms;
 }
 .reveal-2 {
-  animation-delay: 140ms;
+  animation-delay: 120ms;
 }
 .reveal-3 {
-  animation-delay: 210ms;
+  animation-delay: 180ms;
+}
+
+.animate-modal-in {
+  animation: modal-in 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.animate-drawer-right {
+  animation: drawer-in-right 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.animate-drawer-left {
+  animation: drawer-in-left 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 /* =========================================================
@@ -198,7 +261,7 @@ body::before {
 }
 
 .prose-zhiyuan h1 {
-  font-size: clamp(1.75rem, 2.4vw, 2.25rem);
+  font-size: clamp(1.7rem, 2.4vw, 2.2rem);
   font-weight: 700;
   letter-spacing: -0.01em;
   line-height: 1.32;
@@ -208,12 +271,12 @@ body::before {
 }
 
 .prose-zhiyuan h2 {
-  font-size: 1.4rem;
+  font-size: 1.38rem;
   font-weight: 700;
   letter-spacing: -0.005em;
   line-height: 1.45;
   color: var(--ink);
-  margin: 2.75rem 0 1rem;
+  margin: 2.6rem 0 1rem;
   padding-top: 1.25rem;
   border-top: 1px solid var(--line);
   scroll-margin-top: 88px;
@@ -225,7 +288,7 @@ body::before {
   font-weight: 700;
   line-height: 1.6;
   color: var(--ink);
-  margin: 1.9rem 0 0.7rem;
+  margin: 1.85rem 0 0.7rem;
   padding-left: 0.9rem;
   scroll-margin-top: 88px;
 }
@@ -325,12 +388,13 @@ body::before {
 }
 
 /* =========================================================
-   AI 助教回答排版（紧凑、克制）
+   AI 助教回答排版（批注式、紧凑克制）
    ========================================================= */
 .prose-chat {
   font-size: 13.5px;
   line-height: 1.75;
   color: var(--ink-2);
+  overflow-wrap: anywhere;
 }
 .prose-chat p {
   margin-bottom: 0.6rem;
@@ -338,10 +402,28 @@ body::before {
 .prose-chat p:last-child {
   margin-bottom: 0;
 }
+.prose-chat h1,
+.prose-chat h2,
+.prose-chat h3,
+.prose-chat h4 {
+  font-family: var(--font-serif);
+  font-weight: 700;
+  color: var(--ink);
+  margin: 0.85rem 0 0.4rem;
+  line-height: 1.45;
+}
+.prose-chat h1,
+.prose-chat h2 {
+  font-size: 15px;
+}
+.prose-chat h3,
+.prose-chat h4 {
+  font-size: 14px;
+}
 .prose-chat ul,
 .prose-chat ol {
-  margin-bottom: 0.6rem;
-  padding-left: 1.15rem;
+  margin-bottom: 0.65rem;
+  padding-left: 1.2rem;
 }
 .prose-chat ul {
   list-style-type: disc;
@@ -352,19 +434,22 @@ body::before {
 .prose-chat li {
   margin-bottom: 0.25rem;
 }
+.prose-chat li::marker {
+  color: var(--ink-3);
+}
 .prose-chat strong {
   font-weight: 600;
   color: var(--ink);
 }
 .prose-chat blockquote {
-  margin: 0.6rem 0;
+  margin: 0.65rem 0;
   padding-left: 0.85rem;
-  border-left: 2px solid var(--line-strong);
+  border-left: 2px solid var(--vermilion);
   color: var(--ink-3);
 }
 .prose-chat :not(pre) > code {
   font-family: var(--font-mono);
-  font-size: 0.86em;
+  font-size: 0.85em;
   background: var(--paper-3);
   color: var(--vermilion-ink);
   padding: 0.08em 0.36em;
@@ -373,10 +458,11 @@ body::before {
 .prose-chat pre {
   background: #1c1a16;
   color: #efebe2;
-  padding: 0.85rem 1rem;
+  padding: 0.8rem 0.95rem;
   border-radius: 8px;
+  border: 1px solid var(--line);
   overflow-x: auto;
-  font-size: 12.5px;
+  font-size: 12px;
   line-height: 1.7;
   margin: 0.65rem 0;
 }
@@ -387,7 +473,7 @@ body::before {
 }
 
 /* =========================================================
-   引用溯源高亮：跳转到原文时的一次性朱砂脉冲
+   引用溯源高亮：跳转到原文时的一次性赭石/朱砂脉冲
    ========================================================= */
 @keyframes cite-flash {
   0% {
@@ -411,7 +497,10 @@ body::before {
 
 /* 动效可访问性回退 */
 @media (prefers-reduced-motion: reduce) {
-  .reveal {
+  .reveal,
+  .animate-modal-in,
+  .animate-drawer-right,
+  .animate-drawer-left {
     animation: none;
   }
   .cite-highlight {

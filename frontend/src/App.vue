@@ -17,19 +17,33 @@ const currentUserId = ref<number>(1001);
 const demoUsers = ref<DemoUser[]>([]);
 const courses = ref<CourseSummary[]>([]);
 const currentProgress = ref<ProgressSnapshot | null>(null);
+const loadingInitial = ref(true);
+const loadError = ref<string | null>(null);
 const pendingAnchor = ref<string | null>(null);
 const breadcrumb = ref<{ courseTitle: string; lessonTitle: string } | undefined>();
 
-watch(darkMode, (v) => {
-  document.documentElement.classList.toggle('dark', v);
-  try {
-    localStorage.setItem('zhiyuan-theme', v ? 'dark' : 'light');
-  } catch {
-    // 隐私模式下 localStorage 不可用时静默降级
-  }
-});
+const syncThemeColorMeta = (isDark: boolean) => {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (meta) meta.content = isDark ? '#131210' : '#F6F3EC';
+};
+
+watch(
+  darkMode,
+  (v) => {
+    document.documentElement.classList.toggle('dark', v);
+    syncThemeColorMeta(v);
+    try {
+      localStorage.setItem('zhiyuan-theme', v ? 'dark' : 'light');
+    } catch {
+      // 隐私模式下 localStorage 不可用时静默降级
+    }
+  },
+  { immediate: true }
+);
 
 const refreshUserState = async (uid: number) => {
+  loadingInitial.value = courses.value.length === 0;
+  loadError.value = null;
   try {
     const [users, courseList, prog] = await Promise.all([
       api.getDemoUsers(),
@@ -39,8 +53,11 @@ const refreshUserState = async (uid: number) => {
     demoUsers.value = users;
     courses.value = courseList;
     currentProgress.value = prog && prog.lessonId ? prog : null;
-  } catch (e) {
+  } catch (e: any) {
     console.error('Failed to load initial state:', e);
+    loadError.value = e?.message || '无法连接后端服务，请确认 Java (:8088) 与 AI (:8008) 服务已启动';
+  } finally {
+    loadingInitial.value = false;
   }
 };
 
@@ -69,7 +86,14 @@ const handleNavigate = (tab: 'courses' | 'admin') => {
 </script>
 
 <template>
-  <div class="min-h-screen bg-paper text-ink transition-colors duration-300">
+  <div class="min-h-dvh bg-paper text-ink transition-colors duration-200">
+    <a
+      href="#main-content"
+      class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-70 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-ink focus:text-paper focus:text-xs focus:font-medium"
+    >
+      跳至主要内容
+    </a>
+
     <Navbar
       :active-tab="view.type"
       :dark-mode="darkMode"
@@ -83,26 +107,32 @@ const handleNavigate = (tab: 'courses' | 'admin') => {
       @toggle-purchase="handleTogglePurchase"
     />
 
-    <CoursesPage
-      v-if="view.type === 'courses'"
-      :courses="courses"
-      :current-progress="currentProgress"
-      @open-lesson="handleOpenLesson"
-      @toggle-purchase="handleTogglePurchase"
-    />
+    <div id="main-content">
+      <CoursesPage
+        v-if="view.type === 'courses'"
+        :courses="courses"
+        :current-progress="currentProgress"
+        :loading="loadingInitial"
+        :error="loadError"
+        @open-lesson="handleOpenLesson"
+        @toggle-purchase="handleTogglePurchase"
+        @retry="refreshUserState(currentUserId)"
+      />
 
-    <ReaderWorkspacePage
-      v-else-if="view.type === 'reader'"
-      :user-id="currentUserId"
-      :course-id="view.courseId"
-      :lesson-id="view.lessonId"
-      :pending-anchor="pendingAnchor"
-      @clear-pending-anchor="pendingAnchor = null"
-      @select-lesson="handleOpenLesson"
-      @toggle-purchase="handleTogglePurchase"
-      @breadcrumb-change="(b) => (breadcrumb = b)"
-    />
+      <ReaderWorkspacePage
+        v-else-if="view.type === 'reader'"
+        :user-id="currentUserId"
+        :course-id="view.courseId"
+        :lesson-id="view.lessonId"
+        :pending-anchor="pendingAnchor"
+        @clear-pending-anchor="pendingAnchor = null"
+        @select-lesson="handleOpenLesson"
+        @toggle-purchase="handleTogglePurchase"
+        @breadcrumb-change="(b) => (breadcrumb = b)"
+        @back-courses="handleNavigate('courses')"
+      />
 
-    <AdminPage v-else />
+      <AdminPage v-else />
+    </div>
   </div>
 </template>
