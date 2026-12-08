@@ -1,0 +1,67 @@
+services:
+  zhiyuan-postgres:
+    image: pgvector/pgvector:pg16
+    container_name: zhiyuan-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: zhiyuan_rag
+      POSTGRES_USER: zhiyuan
+      POSTGRES_PASSWORD: zhiyuan_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - zhiyuan_pg_data:/var/lib/postgresql/data
+      - ./infra/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U zhiyuan -d zhiyuan_rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - zhiyuan-net
+
+  zhiyuan-redis:
+    image: redis:7-alpine
+    container_name: zhiyuan-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    ports:
+      - "6380:6379"
+    volumes:
+      - zhiyuan_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - zhiyuan-net
+
+  zhiyuan-rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: zhiyuan-rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: zhiyuan
+      RABBITMQ_DEFAULT_PASS: zhiyuan_password
+    ports:
+      - "5673:5672"
+      - "15673:15672"
+    volumes:
+      - zhiyuan_mq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - zhiyuan-net
+
+volumes:
+  zhiyuan_pg_data:
+  zhiyuan_redis_data:
+  zhiyuan_mq_data:
+
+networks:
+  zhiyuan-net:
+    driver: bridge

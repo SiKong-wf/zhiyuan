@@ -1,0 +1,47 @@
+server:
+  port: 8088
+
+spring:
+  application:
+    name: zhiyuan-backend
+  servlet:
+    multipart:
+      max-file-size: 15MB
+      max-request-size: 15MB
+  datasource:
+    url: jdbc:postgresql://localhost:5433/zhiyuan_rag
+    username: zhiyuan
+    password: zhiyuan_password
+    driver-class-name: org.postgresql.Driver
+  jpa:
+    hibernate:
+      ddl-auto: none
+    open-in-view: false
+    properties:
+      hibernate:
+        format_sql: false
+  data:
+    redis:
+      host: localhost
+      port: 6380
+      timeout: 3s
+  rabbitmq:
+    host: localhost
+    port: 5673
+    username: zhiyuan
+    password: zhiyuan_password
+
+zhiyuan:
+  upload-dir: ../uploads
+  ai:
+    rate-limit-per-minute: 20
+    daily-token-limit: 60000
+  rabbit:
+    exchange: zhiyuan.rag.exchange
+    dlx-exchange: zhiyuan.rag.dlx
+    queue: zhiyuan.rag.sync.v2.queue
+    dlq: zhiyuan.rag.sync.dlq
+    routing-key-updated: course.doc.updated
+    routing-key-deleted: course.doc.deleted
+    routing-key-note-updated: user.note.updated
+    routing-key-note-deleted: user.note.deleted

@@ -1,0 +1,27 @@
+# Dependencies & virtual environments
+frontend/node_modules/
+frontend/dist/
+ai-service/.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Java / Maven build outputs
+backend-java/target/
+*.class
+*.jar
+*.war
+
+# Local uploads, secrets & workspace metadata
+uploads/
+.env
+.env.*
+.workbuddy/
+.idea/
+.vscode/
+*.log
+.DS_Store
+Thumbs.db
+
+# Exclude legacy v1.0 video-based PDF (keep locally, track clean v2.0 Markdown docs)
+docs/知源-课程RAG与学情联动助手-需求分析文档.pdf
