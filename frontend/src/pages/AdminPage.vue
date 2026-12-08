@@ -16,6 +16,8 @@ import {
   ShieldCheck,
   Play,
   FileUp,
+  Search,
+  ArrowRight,
 } from 'lucide-vue-next';
 import {
   api,
@@ -35,6 +37,7 @@ const evalReport = ref<EvalReport | null>(null);
 const progressStats = ref<any>(null);
 const benchmarkResult = ref<any>(null);
 
+const lessonQuery = ref('');
 const selectedId = ref<number | null>(null);
 const title = ref('');
 const isFree = ref(false);
@@ -48,38 +51,57 @@ const runningBench = ref(false);
 const toast = ref<string | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 
+let toastTimer: number | null = null;
+
 const previewHtml = computed(() => renderArticleMarkdown(markdown.value));
+
+const filteredLessons = computed(() => {
+  const q = lessonQuery.value.trim().toLowerCase();
+  if (!q) return lessons.value;
+  return lessons.value.filter(
+    (l) => l.title.toLowerCase().includes(q) || l.courseTitle.toLowerCase().includes(q)
+  );
+});
 
 const showToast = (msg: string) => {
   toast.value = msg;
-  setTimeout(() => {
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
     toast.value = null;
-  }, 4000);
+  }, 4200);
 };
 
 const selectLesson = async (id: number) => {
   selectedId.value = id;
-  const raw = await api.getAdminLessonRaw(id);
-  title.value = raw.title;
-  isFree.value = Boolean(raw.isFree);
-  markdown.value = raw.markdownContent;
+  try {
+    const raw = await api.getAdminLessonRaw(id);
+    title.value = raw.title;
+    isFree.value = Boolean(raw.isFree);
+    markdown.value = raw.markdownContent;
+  } catch (err: any) {
+    showToast(`加载讲义失败：${err?.message || err}`);
+  }
 };
 
 const loadAll = async () => {
-  const [s, list, jobs, ev, pStats] = await Promise.all([
-    api.getRagStats(),
-    api.listAdminLessons(),
-    api.listIngestJobs(),
-    api.getLatestEval(),
-    api.getProgressStats(),
-  ]);
-  stats.value = s;
-  lessons.value = list;
-  ingestJobs.value = jobs;
-  if (ev && !('empty' in ev)) evalReport.value = ev;
-  progressStats.value = pStats;
-  if (!selectedId.value && list.length > 0) {
-    await selectLesson(list[0].id);
+  try {
+    const [s, list, jobs, ev, pStats] = await Promise.all([
+      api.getRagStats(),
+      api.listAdminLessons(),
+      api.listIngestJobs(),
+      api.getLatestEval(),
+      api.getProgressStats(),
+    ]);
+    stats.value = s;
+    lessons.value = list;
+    ingestJobs.value = jobs;
+    if (ev && !('empty' in ev)) evalReport.value = ev;
+    progressStats.value = pStats;
+    if (!selectedId.value && list.length > 0) {
+      await selectLesson(list[0].id);
+    }
+  } catch (err: any) {
+    showToast(`工程台数据加载失败：${err?.message || err}`);
   }
 };
 
@@ -96,10 +118,12 @@ const handleSave = async () => {
     });
     showToast(
       res.mqPublished
-        ? `已保存并创建入库任务 #${res.jobId}，RabbitMQ 正在异步重建父子切片！`
+        ? `已保存并创建入库任务 #${res.jobId}，RabbitMQ 正在异步重建父子切片`
         : '讲义已保存（MQ 未连接，可点击右侧手动重建）'
     );
     setTimeout(() => loadAll(), 1400);
+  } catch (err: any) {
+    showToast(`保存失败：${err?.message || err}`);
   } finally {
     saving.value = false;
   }
@@ -112,7 +136,7 @@ const handleFileUpload = async (e: Event) => {
   uploading.value = true;
   try {
     const res = await api.uploadLessonFile(selectedId.value, file);
-    showToast(`已上传 ${res.fileName}（${res.sourceFormat}），异步解析任务 #${res.jobId} 已入队！`);
+    showToast(`已上传 ${res.fileName}（${res.sourceFormat}），异步解析任务 #${res.jobId} 已入队`);
     setTimeout(async () => {
       await loadAll();
       if (selectedId.value) await selectLesson(selectedId.value);
@@ -134,6 +158,8 @@ const handleForceSync = async () => {
       `父子切片重建完成：${res.parents ?? 0} 父块 / ${res.chunks ?? 0} 子切片（${res.elapsedMs}ms）`
     );
     await loadAll();
+  } catch (err: any) {
+    showToast(`重建失败：${err?.message || err}`);
   } finally {
     syncing.value = false;
   }
@@ -147,6 +173,8 @@ const handleSyncAll = async () => {
       `全量父子切片同步完成：${res.syncedParents} 父块 / ${res.syncedChunks} 子切片 / ${res.syncedNotes} 私有笔记`
     );
     await loadAll();
+  } catch (err: any) {
+    showToast(`全量重建失败：${err?.message || err}`);
   } finally {
     syncing.value = false;
   }
@@ -156,7 +184,9 @@ const handleRunEval = async () => {
   runningEval.value = true;
   try {
     evalReport.value = await api.runEval();
-    showToast(`18 题三策略对比评测完成（耗时 ${evalReport.value.summary.totalElapsedMs}ms）！`);
+    showToast(`18 题三策略对比评测完成（总耗时 ${evalReport.value.summary.totalElapsedMs}ms）`);
+  } catch (err: any) {
+    showToast(`评测执行失败：${err?.message || err}`);
   } finally {
     runningEval.value = false;
   }
@@ -168,8 +198,10 @@ const handleRunBenchmark = async () => {
     benchmarkResult.value = await api.runProgressBenchmark(300, 10);
     progressStats.value = benchmarkResult.value.overallStats;
     showToast(
-      `心跳压测完成：300 次并发请求合并为 ${benchmarkResult.value.dbRowsFlushed} 次落库，写放大降低 ${benchmarkResult.value.writeReductionPercent}%！`
+      `心跳压测完成：300 次并发请求合并为 ${benchmarkResult.value.dbRowsFlushed} 次落库，写放大降低 ${benchmarkResult.value.writeReductionPercent}%`
     );
+  } catch (err: any) {
+    showToast(`压测执行失败：${err?.message || err}`);
   } finally {
     runningBench.value = false;
   }
@@ -178,220 +210,263 @@ const handleRunBenchmark = async () => {
 const modeLabel = (mode: string) => {
   if (mode === 'vector_only') return 'Baseline · 纯向量检索';
   if (mode === 'hybrid_rrf') return 'V1 · 双路混合 + RRF';
-  return 'V2 · 混合 RRF + 学情提权（知源线上）';
+  return 'V2 · 混合 RRF + 学情提权';
 };
 </script>
 
 <template>
-  <main class="max-w-7xl mx-auto px-4 lg:px-8 py-7 space-y-6">
+  <main class="max-w-[1360px] mx-auto px-5 lg:px-8 py-9 pb-20 space-y-8">
+    <!-- 全局 Toast -->
     <div
       v-if="toast"
-      class="fixed bottom-6 right-6 z-50 px-4 py-3 rounded-2xl bg-zinc-900 dark:bg-indigo-600 text-white text-xs font-medium shadow-xl flex items-center gap-2"
+      role="status"
+      aria-live="polite"
+      class="animate-modal-in fixed bottom-6 right-6 z-70 max-w-md px-4 py-3 rounded-lg bg-ink text-paper border border-line-strong shadow-[0_18px_40px_-14px_rgba(28,26,22,0.5)] text-xs font-medium flex items-center gap-2.5"
     >
-      <CheckCircle2 class="w-4 h-4 text-emerald-400" />
-      {{ toast }}
+      <CheckCircle2 class="w-4 h-4 text-celadon shrink-0" aria-hidden="true" />
+      <span class="leading-relaxed">{{ toast }}</span>
     </div>
 
-    <!-- Header + Tabs -->
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <h1 class="text-xl font-bold text-zinc-900 dark:text-zinc-50">
-          知源知识库工程台 · 评测实验室与性能观测
+    <!-- 页头 + 视图切换 -->
+    <header class="reveal flex flex-wrap items-end justify-between gap-5 pb-7 border-b border-line">
+      <div class="space-y-2.5">
+        <div class="flex items-center gap-2.5 text-[11px] uppercase tracking-[0.2em] text-ink-3">
+          <span class="h-px w-6 bg-vermilion" aria-hidden="true" />
+          Engineering Console · RAG &amp; Telemetry
+        </div>
+        <h1 class="font-serif text-2xl sm:text-[28px] font-bold text-ink leading-tight">
+          知源知识库工程台
         </h1>
-        <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-          支持父子切片增量入库、PDF/MD 多格式解析状态机、三策略 RAG 量化对比评测与心跳合并写压测
+        <p class="text-xs text-ink-3 leading-relaxed max-w-2xl">
+          父子切片增量入库、PDF/MD 多格式解析状态机、三策略 RAG 量化对比评测与高并发心跳合并写压测。
         </p>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2.5">
         <div
-          class="flex items-center gap-1 p-1 rounded-xl bg-zinc-100 dark:bg-zinc-900 border border-[#e6e5e0] dark:border-zinc-800"
+          role="tablist"
+          aria-label="工程台功能模块"
+          class="flex items-center gap-0.5 p-1 rounded-lg bg-paper-2 border border-line"
         >
           <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'editor'"
             @click="activeTab = 'editor'"
             :class="[
-              'px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-all',
+              'h-8 px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors',
               activeTab === 'editor'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200',
+                ? 'bg-surface text-ink border border-line shadow-[0_1px_2px_rgba(28,26,22,0.05)]'
+                : 'border border-transparent text-ink-3 hover:text-ink',
             ]"
           >
-            <Edit3 class="w-3.5 h-3.5" /> 讲义与入库流水线
+            <Edit3 class="w-3.5 h-3.5" aria-hidden="true" />
+            讲义与入库
           </button>
           <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'eval'"
             @click="activeTab = 'eval'"
             :class="[
-              'px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-all',
+              'h-8 px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors',
               activeTab === 'eval'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200',
+                ? 'bg-surface text-ink border border-line shadow-[0_1px_2px_rgba(28,26,22,0.05)]'
+                : 'border border-transparent text-ink-3 hover:text-ink',
             ]"
           >
-            <FlaskConical class="w-3.5 h-3.5" /> RAG 评测实验室
+            <FlaskConical class="w-3.5 h-3.5" aria-hidden="true" />
+            RAG 评测实验室
           </button>
           <button
+            type="button"
+            role="tab"
+            :aria-selected="activeTab === 'perf'"
             @click="activeTab = 'perf'"
             :class="[
-              'px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-all',
+              'h-8 px-3 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors',
               activeTab === 'perf'
-                ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-xs'
-                : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200',
+                ? 'bg-surface text-ink border border-line shadow-[0_1px_2px_rgba(28,26,22,0.05)]'
+                : 'border border-transparent text-ink-3 hover:text-ink',
             ]"
           >
-            <Activity class="w-3.5 h-3.5" /> 心跳合并写压测
+            <Activity class="w-3.5 h-3.5" aria-hidden="true" />
+            心跳压测台
           </button>
         </div>
 
         <button
+          type="button"
           @click="handleSyncAll"
           :disabled="syncing"
-          class="px-3.5 py-2 rounded-xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-indigo-400 text-xs font-semibold text-zinc-800 dark:text-zinc-100 flex items-center gap-1.5 cursor-pointer"
+          class="h-10 px-3.5 rounded-lg border border-line-strong bg-surface hover:border-vermilion hover:text-vermilion disabled:opacity-50 text-xs font-medium text-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer"
         >
-          <RefreshCw :class="['w-3.5 h-3.5', syncing ? 'animate-spin' : '']" />
+          <RefreshCw
+            :class="['w-3.5 h-3.5', syncing ? 'animate-spin text-vermilion' : '']"
+            aria-hidden="true"
+          />
           全量重建
         </button>
       </div>
-    </div>
+    </header>
 
-    <!-- KPI Cards -->
-    <div class="grid grid-cols-1 sm:grid-cols-4 gap-4">
-      <div
-        class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex items-center gap-3.5"
-      >
-        <div
-          class="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0"
-        >
-          <Layers class="w-5 h-5" />
+    <!-- 账册式四栏 KPI 指标带 -->
+    <section
+      aria-label="核心运行指标"
+      class="reveal reveal-1 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 rounded-lg border border-line bg-surface divide-y sm:divide-y-0 sm:divide-x divide-line overflow-hidden"
+    >
+      <div class="p-5 space-y-2">
+        <div class="flex items-center justify-between text-[11px] text-ink-3">
+          <span>父块 / 子切片 / 私有笔记</span>
+          <Layers class="w-3.5 h-3.5 text-vermilion" aria-hidden="true" />
         </div>
-        <div>
-          <div class="text-[11px] text-zinc-500">父块 / 子切片 / 私有笔记</div>
-          <div class="text-lg font-bold text-zinc-900 dark:text-zinc-50 mt-0.5">
-            {{ stats?.totalParents ?? 0 }} / {{ stats?.totalChunks ?? 0 }} / {{ stats?.privateNoteChunks ?? 0 }}
-          </div>
-          <div class="text-[10px] text-zinc-400">引擎：{{ stats?.embedder || 'loading' }}</div>
+        <div class="font-serif text-2xl font-bold text-ink tabular-nums tracking-tight">
+          {{ stats?.totalParents ?? 0 }}
+          <span class="text-ink-3/60 font-normal">/</span>
+          {{ stats?.totalChunks ?? 0 }}
+          <span class="text-ink-3/60 font-normal">/</span>
+          {{ stats?.privateNoteChunks ?? 0 }}
+        </div>
+        <div class="text-[11px] font-mono text-ink-3 truncate">
+          引擎：{{ stats?.embedder || 'loading…' }}
         </div>
       </div>
 
-      <div
-        class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex items-center gap-3.5"
-      >
-        <div
-          class="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0"
-        >
-          <Zap class="w-5 h-5" />
+      <div class="p-5 space-y-2">
+        <div class="flex items-center justify-between text-[11px] text-ink-3">
+          <span>平均混合检索耗时</span>
+          <Zap class="w-3.5 h-3.5 text-celadon" aria-hidden="true" />
         </div>
-        <div>
-          <div class="text-[11px] text-zinc-500">平均混合检索耗时</div>
-          <div class="text-lg font-bold text-zinc-900 dark:text-zinc-50 mt-0.5">
-            {{ stats?.queryMetrics.avgRetrievalMs ?? 0 }} <span class="text-xs font-normal">ms</span>
-          </div>
-          <div class="text-[10px] text-zinc-400">
-            目标 P95 &lt; 150ms · 首字 {{ stats?.queryMetrics.avgTtftMs ?? 0 }}ms
-          </div>
+        <div class="font-serif text-2xl font-bold text-ink tabular-nums tracking-tight">
+          {{ stats?.queryMetrics.avgRetrievalMs ?? 0 }}
+          <span class="font-mono text-xs font-normal text-ink-3 ml-0.5">ms</span>
+        </div>
+        <div class="text-[11px] font-mono text-ink-3 tabular-nums">
+          目标 P95 &lt; 150ms · 首字 {{ stats?.queryMetrics.avgTtftMs ?? 0 }}ms
         </div>
       </div>
 
-      <div
-        class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex items-center gap-3.5"
-      >
-        <div
-          class="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0"
-        >
-          <Database class="w-5 h-5" />
+      <div class="p-5 space-y-2">
+        <div class="flex items-center justify-between text-[11px] text-ink-3">
+          <span>累计答疑 / Token 消耗</span>
+          <Database class="w-3.5 h-3.5 text-ochre" aria-hidden="true" />
         </div>
-        <div>
-          <div class="text-[11px] text-zinc-500">累计答疑 / Token 消耗</div>
-          <div class="text-lg font-bold text-zinc-900 dark:text-zinc-50 mt-0.5">
-            {{ stats?.queryMetrics.totalQueries ?? 0 }} 次
-          </div>
-          <div class="text-[10px] text-zinc-400">
-            累计 {{ (stats?.queryMetrics.totalTokens ?? 0).toLocaleString() }} tokens · {{ stats?.queryMetrics.refusedCount ?? 0 }} 拒答
-          </div>
+        <div class="font-serif text-2xl font-bold text-ink tabular-nums tracking-tight">
+          {{ stats?.queryMetrics.totalQueries ?? 0 }}
+          <span class="font-sans text-xs font-normal text-ink-3 ml-0.5">次</span>
+        </div>
+        <div class="text-[11px] font-mono text-ink-3 tabular-nums">
+          {{ (stats?.queryMetrics.totalTokens ?? 0).toLocaleString() }} tokens ·
+          {{ stats?.queryMetrics.refusedCount ?? 0 }} 拒答
         </div>
       </div>
 
-      <div
-        class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 p-4 flex items-center gap-3.5"
-      >
-        <div
-          class="w-10 h-10 rounded-xl bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 flex items-center justify-center shrink-0"
-        >
-          <Activity class="w-5 h-5" />
+      <div class="p-5 space-y-2">
+        <div class="flex items-center justify-between text-[11px] text-ink-3">
+          <span>心跳合并写放大降低</span>
+          <Activity class="w-3.5 h-3.5 text-mineral" aria-hidden="true" />
         </div>
-        <div>
-          <div class="text-[11px] text-zinc-500">心跳合并写放大降低</div>
-          <div class="text-lg font-bold text-zinc-900 dark:text-zinc-50 mt-0.5">
-            {{ progressStats?.writeReductionPercent ?? 0 }}%
-          </div>
-          <div class="text-[10px] text-zinc-400">
-            吸收 {{ progressStats?.totalHeartbeatsAbsorbed ?? 0 }} 心跳 → {{ progressStats?.totalDbFlushes ?? 0 }} 落库
-          </div>
+        <div class="font-serif text-2xl font-bold text-ink tabular-nums tracking-tight">
+          {{ progressStats?.writeReductionPercent ?? 0 }}%
+        </div>
+        <div class="text-[11px] font-mono text-ink-3 tabular-nums">
+          {{ progressStats?.totalHeartbeatsAbsorbed ?? 0 }} 心跳 →
+          {{ progressStats?.totalDbFlushes ?? 0 }} 落库
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- TAB 1: Editor + Multi-format Upload + Ingest Job State Machine -->
+    <!-- TAB 1: 讲义编校与入库流水线 -->
     <template v-if="activeTab === 'editor'">
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 min-h-[500px]">
+      <section
+        class="reveal reveal-2 grid grid-cols-1 lg:grid-cols-12 rounded-lg border border-line bg-surface overflow-hidden min-h-[540px]"
+      >
+        <!-- 左：讲义卷宗目录 -->
         <div
-          class="lg:col-span-4 rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden flex flex-col"
+          class="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-line bg-paper-2/60 flex flex-col max-h-[600px]"
         >
-          <div
-            class="px-4 py-3 border-b border-[#e6e5e0] dark:border-zinc-800 text-xs font-semibold text-zinc-700 dark:text-zinc-200"
-          >
-            选择小节讲义 ({{ lessons.length }})
+          <div class="p-3.5 border-b border-line space-y-2.5">
+            <div class="flex items-center justify-between text-xs font-semibold text-ink">
+              <span>小节讲义索引</span>
+              <span class="font-mono text-[11px] font-normal text-ink-3 tabular-nums">
+                {{ filteredLessons.length }} / {{ lessons.length }}
+              </span>
+            </div>
+            <div class="relative">
+              <Search
+                class="w-3.5 h-3.5 text-ink-3 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-hidden="true"
+              />
+              <input
+                v-model="lessonQuery"
+                type="search"
+                aria-label="筛选小节讲义"
+                placeholder="筛选专栏或小节标题…"
+                class="w-full h-8 pl-8 pr-3 rounded-md border border-line bg-surface text-xs text-ink placeholder:text-ink-3 focus:outline-none focus:border-vermilion"
+              />
+            </div>
           </div>
-          <div class="flex-1 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/80">
+
+          <div class="flex-1 overflow-y-auto divide-y divide-line">
             <button
-              v-for="l in lessons"
+              v-for="l in filteredLessons"
               :key="l.id"
+              type="button"
               @click="selectLesson(l.id)"
               :class="[
-                'w-full text-left px-4 py-3 transition-colors cursor-pointer',
+                'w-full text-left px-4 py-3 transition-colors cursor-pointer border-l-2',
                 selectedId === l.id
-                  ? 'bg-indigo-50/80 dark:bg-indigo-950/50'
-                  : 'hover:bg-zinc-50 dark:hover:bg-zinc-800/50',
+                  ? 'border-l-vermilion bg-surface'
+                  : 'border-l-transparent hover:bg-paper-3/50',
               ]"
             >
-              <div class="text-[11px] text-zinc-400 truncate">{{ l.courseTitle }}</div>
-              <div
-                class="text-xs font-semibold text-zinc-900 dark:text-zinc-100 mt-0.5 flex items-center justify-between gap-2"
-              >
+              <div class="text-[10.5px] text-ink-3 truncate">{{ l.courseTitle }}</div>
+              <div class="text-xs font-semibold text-ink mt-0.5 flex items-center justify-between gap-2">
                 <span class="truncate">{{ l.title }}</span>
                 <span
                   v-if="l.isFree"
-                  class="px-1.5 py-0.5 rounded text-[10px] bg-emerald-50 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400 shrink-0"
+                  class="px-1.5 py-px rounded-[3px] border border-celadon/35 bg-celadon-soft text-celadon text-[10px] font-medium shrink-0"
                 >
                   试读
                 </span>
               </div>
-              <div class="text-[10px] font-mono text-zinc-400 mt-1 truncate">
+              <div class="text-[10px] font-mono text-ink-3 mt-1 truncate">
                 hash: {{ l.contentHash ? l.contentHash.slice(0, 12) : '未同步' }}
               </div>
             </button>
+            <div
+              v-if="filteredLessons.length === 0"
+              class="px-4 py-10 text-center text-xs text-ink-3"
+            >
+              没有匹配的讲义小节
+            </div>
           </div>
         </div>
 
-        <div
-          class="lg:col-span-8 rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden flex flex-col"
-        >
+        <!-- 右：纸面编校与预览 -->
+        <div class="lg:col-span-8 flex flex-col min-h-[520px]">
           <div
-            class="px-4 py-3 border-b border-[#e6e5e0] dark:border-zinc-800 flex flex-wrap items-center justify-between gap-3"
+            class="px-4 py-3 border-b border-line bg-surface flex flex-wrap items-center justify-between gap-3"
           >
             <div class="flex items-center gap-3 flex-1 min-w-[200px]">
               <input
                 v-model="title"
-                class="flex-1 text-sm font-semibold bg-transparent text-zinc-900 dark:text-zinc-100 focus:outline-none border-b border-transparent focus:border-indigo-400 pb-0.5"
+                aria-label="小节标题"
+                class="flex-1 font-serif text-[15px] font-bold bg-transparent text-ink focus:outline-none border-b border-transparent focus:border-vermilion pb-0.5"
               />
               <label
-                class="flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer shrink-0"
+                class="flex items-center gap-1.5 text-xs text-ink-2 cursor-pointer shrink-0 select-none"
               >
-                <input v-model="isFree" type="checkbox" class="rounded accent-indigo-600" />
+                <input
+                  v-model="isFree"
+                  type="checkbox"
+                  class="rounded accent-[var(--vermilion)]"
+                />
                 免费试读
               </label>
             </div>
 
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
               <input
                 ref="fileInputRef"
                 type="file"
@@ -400,249 +475,312 @@ const modeLabel = (mode: string) => {
                 @change="handleFileUpload"
               />
               <button
+                type="button"
                 @click="fileInputRef?.click()"
                 :disabled="uploading"
-                class="px-2.5 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+                class="h-8 px-2.5 rounded-md border border-celadon/40 bg-celadon-soft text-celadon hover:border-celadon text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
               >
-                <Loader2 v-if="uploading" class="w-3.5 h-3.5 animate-spin" />
-                <FileUp v-else class="w-3.5 h-3.5" />
+                <Loader2 v-if="uploading" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                <FileUp v-else class="w-3.5 h-3.5" aria-hidden="true" />
                 上传 PDF/MD
               </button>
               <button
+                type="button"
                 @click="previewMode = !previewMode"
-                class="px-2.5 py-1.5 rounded-lg border border-[#e6e5e0] dark:border-zinc-700 text-xs text-zinc-600 dark:text-zinc-300 flex items-center gap-1 cursor-pointer"
+                class="h-8 px-2.5 rounded-md border border-line bg-paper text-xs text-ink-2 hover:border-line-strong hover:text-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer"
               >
-                <Edit3 v-if="previewMode" class="w-3.5 h-3.5" />
-                <Eye v-else class="w-3.5 h-3.5" />
-                {{ previewMode ? '编辑' : '预览' }}
+                <Edit3 v-if="previewMode" class="w-3.5 h-3.5" aria-hidden="true" />
+                <Eye v-else class="w-3.5 h-3.5" aria-hidden="true" />
+                {{ previewMode ? '返回编辑' : '排版预览' }}
               </button>
               <button
+                type="button"
                 @click="handleForceSync"
                 :disabled="syncing"
-                class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 text-xs font-medium flex items-center gap-1 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 cursor-pointer"
+                class="h-8 px-2.5 rounded-md border border-line bg-paper text-xs text-ink-2 hover:border-vermilion hover:text-vermilion inline-flex items-center gap-1.5 transition-colors cursor-pointer"
               >
-                <RefreshCw :class="['w-3.5 h-3.5', syncing ? 'animate-spin' : '']" />
-                重建
+                <RefreshCw
+                  :class="['w-3.5 h-3.5', syncing ? 'animate-spin' : '']"
+                  aria-hidden="true"
+                />
+                重建切片
               </button>
               <button
+                type="button"
                 @click="handleSave"
-                disabled-class="opacity-50"
                 :disabled="saving"
-                class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                class="h-8 px-3.5 rounded-md bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
               >
-                <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" />
-                <Save v-else class="w-3.5 h-3.5" />
+                <Loader2 v-if="saving" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                <Save v-else class="w-3.5 h-3.5" aria-hidden="true" />
                 保存并同步
               </button>
             </div>
           </div>
 
-          <div class="flex-1 p-4 overflow-y-auto">
+          <div class="flex-1 p-5 overflow-y-auto bg-paper/45">
             <div v-if="previewMode" class="prose-zhiyuan max-w-none" v-html="previewHtml" />
             <textarea
               v-else
               v-model="markdown"
-              class="w-full h-full min-h-[400px] resize-none bg-transparent font-mono text-xs leading-relaxed text-zinc-800 dark:text-zinc-200 focus:outline-none"
+              aria-label="讲义 Markdown 正文"
+              class="w-full h-full min-h-[440px] resize-none bg-transparent font-mono text-[12.5px] leading-[1.8] text-ink focus:outline-none"
             />
           </div>
         </div>
-      </div>
+      </section>
 
-      <!-- Ingest Jobs State Machine Table -->
-      <div class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
-        <div class="px-5 py-3.5 border-b border-[#e6e5e0] dark:border-zinc-800 flex items-center justify-between">
-          <div class="text-xs font-bold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
-            <Upload class="w-4 h-4 text-indigo-500" />
+      <!-- 异步入库任务状态机账表 -->
+      <section class="rounded-lg border border-line bg-surface overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-line flex items-center justify-between gap-3">
+          <div class="text-xs font-semibold text-ink flex items-center gap-2">
+            <Upload class="w-4 h-4 text-vermilion" aria-hidden="true" />
             异步文档解析与父子切片任务流水线（RabbitMQ + DLX 状态机）
           </div>
           <button
+            type="button"
             @click="loadAll"
-            class="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+            class="text-xs text-ink-3 hover:text-vermilion transition-colors cursor-pointer inline-flex items-center gap-1"
           >
+            <RefreshCw class="w-3 h-3" aria-hidden="true" />
             刷新状态
           </button>
         </div>
+
         <div class="overflow-x-auto">
           <table class="w-full text-left text-xs">
-            <thead class="bg-[#faf9f6] dark:bg-zinc-950 text-[11px] text-zinc-500">
+            <thead class="bg-paper-2 text-[11px] text-ink-3 border-b border-line">
               <tr>
-                <th class="px-4 py-2.5">Job ID</th>
-                <th class="px-4 py-2.5">小节 / 文件名</th>
-                <th class="px-4 py-2.5">格式</th>
-                <th class="px-4 py-2.5">状态机</th>
-                <th class="px-4 py-2.5">父块 / 子切片</th>
-                <th class="px-4 py-2.5">耗时</th>
+                <th class="px-4 py-2.5 font-medium">Job ID</th>
+                <th class="px-4 py-2.5 font-medium">小节 / 文件名</th>
+                <th class="px-4 py-2.5 font-medium">格式</th>
+                <th class="px-4 py-2.5 font-medium">状态机</th>
+                <th class="px-4 py-2.5 font-medium">父块 / 子切片</th>
+                <th class="px-4 py-2.5 font-medium">耗时</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800">
+            <tbody class="divide-y divide-line">
               <tr v-if="ingestJobs.length === 0">
-                <td colspan="6" class="px-4 py-6 text-center text-zinc-400">
-                  暂无异步入库任务记录。点击上方「保存并同步」或「上传 PDF/MD」即可触发完整 MQ 状态机流水线！
+                <td colspan="6" class="px-4 py-8 text-center text-ink-3">
+                  暂无异步入库任务记录。点击上方「保存并同步」或「上传 PDF/MD」即可触发完整 MQ 状态机流水线。
                 </td>
               </tr>
-              <tr v-for="j in ingestJobs" :key="j.id" class="hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30">
-                <td class="px-4 py-2.5 font-mono text-zinc-500">#{{ j.id }}</td>
-                <td class="px-4 py-2.5 font-medium text-zinc-800 dark:text-zinc-200">
+              <tr
+                v-for="j in ingestJobs"
+                :key="j.id"
+                class="hover:bg-paper-2/50 transition-colors"
+              >
+                <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">#{{ j.id }}</td>
+                <td class="px-4 py-2.5 font-medium text-ink">
                   Lesson #{{ j.lessonId }} · {{ j.fileName }}
                 </td>
                 <td class="px-4 py-2.5">
-                  <span class="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-[10px] font-mono">
+                  <span class="px-1.5 py-0.5 rounded-[3px] border border-line bg-paper text-[10px] font-mono text-ink-2">
                     {{ j.sourceFormat }}
                   </span>
                 </td>
                 <td class="px-4 py-2.5">
                   <span
                     :class="[
-                      'px-2 py-0.5 rounded-full text-[10px] font-semibold',
+                      'px-2 py-0.5 rounded-[4px] border text-[10px] font-semibold font-mono',
                       j.status === 'SUCCEEDED'
-                        ? 'bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                        ? 'border-celadon/35 bg-celadon-soft text-celadon'
                         : j.status === 'FAILED'
-                        ? 'bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300'
-                        : 'bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-300',
+                          ? 'border-crimson/35 bg-crimson-soft text-crimson'
+                          : 'border-ochre/35 bg-ochre-soft text-ochre',
                     ]"
                   >
                     {{ j.status }}
                   </span>
                 </td>
-                <td class="px-4 py-2.5 font-mono text-zinc-600 dark:text-zinc-300">
+                <td class="px-4 py-2.5 font-mono text-ink-2 tabular-nums">
                   {{ j.parentCount }} / {{ j.childCount }}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-zinc-500">{{ j.elapsedMs }} ms</td>
+                <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">{{ j.elapsedMs }} ms</td>
               </tr>
             </tbody>
           </table>
         </div>
-      </div>
+      </section>
     </template>
 
-    <!-- TAB 2: RAG Offline Evaluation Lab -->
+    <!-- TAB 2: RAG 离线量化评测实验室 -->
     <template v-else-if="activeTab === 'eval'">
-      <div class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-6">
-        <div class="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-50 flex items-center gap-2">
-              <FlaskConical class="w-4 h-4 text-indigo-600" />
+      <section class="reveal rounded-lg border border-line bg-surface p-6 space-y-6">
+        <div class="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-line">
+          <div class="space-y-1">
+            <h2 class="font-serif text-lg font-bold text-ink flex items-center gap-2">
+              <FlaskConical class="w-4 h-4 text-vermilion" aria-hidden="true" />
               RAG 离线量化评测实验室（18 题三策略对比）
             </h2>
-            <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-              覆盖：精准术语检索（8题）+ 学情提权消歧（4题）+ 未购付费课红队越权测试（3题）+ 超纲幻觉拒答测试（3题）
+            <p class="text-xs text-ink-3 leading-relaxed">
+              覆盖：精准术语检索（8题）· 学情提权消歧（4题）· 未购付费课红队越权测试（3题）· 超纲幻觉拒答测试（3题）
             </p>
           </div>
           <button
+            type="button"
             @click="handleRunEval"
             :disabled="runningEval"
-            class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-2 shadow-sm cursor-pointer"
+            class="h-10 px-4 rounded-lg bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
           >
-            <Loader2 v-if="runningEval" class="w-4 h-4 animate-spin" />
-            <Play v-else class="w-4 h-4" />
-            {{ runningEval ? '正在运行 18×3 评测...' : '一键运行三策略对比评测' }}
+            <Loader2 v-if="runningEval" class="w-4 h-4 animate-spin" aria-hidden="true" />
+            <Play v-else class="w-3.5 h-3.5" aria-hidden="true" />
+            {{ runningEval ? '正在运行 18×3 评测…' : '一键运行三策略对比评测' }}
           </button>
         </div>
 
-        <div v-if="!evalReport" class="py-12 text-center text-xs text-zinc-400">
-          尚未运行过评测，点击右上角按钮立即生成可写入简历的真实量化数据！
+        <div
+          v-if="!evalReport"
+          class="py-14 text-center border border-dashed border-line-strong rounded-lg bg-paper/50 space-y-2"
+        >
+          <div class="font-serif text-sm font-semibold text-ink">尚未生成离线评测报告</div>
+          <p class="text-xs text-ink-3">
+            点击右上角「一键运行三策略对比评测」，即可生成可验证的 HitRate / MRR / 越权泄露率量化结果。
+          </p>
         </div>
 
         <template v-else>
-          <!-- Strategy Comparison Cards -->
+          <!-- 三策略对比账卡 -->
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div
               v-for="s in evalReport.summary.strategies"
               :key="s.mode"
               :class="[
-                'rounded-2xl border p-5 space-y-4',
+                'rounded-lg border p-5 space-y-4',
                 s.mode === 'hybrid_rrf_boost'
-                  ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/40 dark:bg-indigo-950/25'
-                  : 'border-[#e6e5e0] dark:border-zinc-800 bg-[#faf9f6] dark:bg-zinc-950',
+                  ? 'border-line border-t-2 border-t-vermilion bg-paper/70'
+                  : 'border-line bg-paper/35',
               ]"
             >
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100">
-                  {{ modeLabel(s.mode) }}
+              <div class="flex items-start justify-between gap-2">
+                <div class="space-y-1">
+                  <div class="text-xs font-semibold text-ink">
+                    {{ modeLabel(s.mode) }}
+                  </div>
+                  <span
+                    v-if="s.mode === 'hybrid_rrf_boost'"
+                    class="inline-block px-1.5 py-px rounded-[3px] bg-vermilion-soft text-vermilion-ink text-[10px] font-medium"
+                  >
+                    知源线上默认策略
+                  </span>
+                </div>
+                <span class="text-[11px] font-mono text-ink-3 tabular-nums shrink-0">
+                  {{ s.avgRetrievalMs }} ms
                 </span>
-                <span class="text-[11px] font-mono text-zinc-500">{{ s.avgRetrievalMs }} ms</span>
               </div>
 
-              <div class="space-y-2.5 text-xs">
-                <div class="space-y-1">
+              <div class="space-y-3 text-xs">
+                <div class="space-y-1.5">
                   <div class="flex justify-between">
-                    <span class="text-zinc-500">HitRate@1（首位命中）</span>
-                    <span class="font-bold text-zinc-900 dark:text-zinc-100">{{ s.hitRateAt1 }}%</span>
+                    <span class="text-ink-3">HitRate@1（首位命中）</span>
+                    <span class="font-mono font-semibold text-ink tabular-nums">
+                      {{ s.hitRateAt1 }}%
+                    </span>
                   </div>
-                  <div class="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                    <div class="h-full bg-indigo-600 rounded-full" :style="{ width: `${s.hitRateAt1}%` }" />
+                  <div class="h-[4px] bg-paper-3 overflow-hidden">
+                    <div
+                      class="h-full bg-vermilion transition-all duration-500"
+                      :style="{ width: `${s.hitRateAt1}%` }"
+                    />
                   </div>
                 </div>
 
-                <div class="space-y-1">
+                <div class="space-y-1.5">
                   <div class="flex justify-between">
-                    <span class="text-zinc-500">HitRate@3 / @5</span>
-                    <span class="font-bold text-zinc-900 dark:text-zinc-100">{{ s.hitRateAt3 }}% / {{ s.hitRateAt5 }}%</span>
+                    <span class="text-ink-3">HitRate@3 / @5</span>
+                    <span class="font-mono font-semibold text-ink tabular-nums">
+                      {{ s.hitRateAt3 }}% / {{ s.hitRateAt5 }}%
+                    </span>
                   </div>
-                  <div class="h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                    <div class="h-full bg-emerald-500 rounded-full" :style="{ width: `${s.hitRateAt5}%` }" />
+                  <div class="h-[4px] bg-paper-3 overflow-hidden">
+                    <div
+                      class="h-full bg-celadon transition-all duration-500"
+                      :style="{ width: `${s.hitRateAt5}%` }"
+                    />
                   </div>
                 </div>
 
-                <div class="pt-2 border-t border-zinc-200/70 dark:border-zinc-800 grid grid-cols-3 gap-2 text-center">
+                <div class="pt-3 border-t border-line grid grid-cols-3 gap-2 text-center">
                   <div>
-                    <div class="text-[10px] text-zinc-400">MRR</div>
-                    <div class="text-sm font-bold text-indigo-600 dark:text-indigo-400">{{ s.mrr }}</div>
+                    <div class="text-[10px] text-ink-3">MRR</div>
+                    <div class="font-mono text-sm font-bold text-ink mt-0.5 tabular-nums">
+                      {{ s.mrr }}
+                    </div>
                   </div>
                   <div>
-                    <div class="text-[10px] text-zinc-400">越权泄露</div>
-                    <div class="text-sm font-bold text-emerald-600 dark:text-emerald-400">{{ s.unauthorizedLeakRate }}%</div>
+                    <div class="text-[10px] text-ink-3">越权泄露</div>
+                    <div
+                      :class="[
+                        'font-mono text-sm font-bold mt-0.5 tabular-nums',
+                        s.unauthorizedLeakRate === 0 ? 'text-celadon' : 'text-crimson',
+                      ]"
+                    >
+                      {{ s.unauthorizedLeakRate }}%
+                    </div>
                   </div>
                   <div>
-                    <div class="text-[10px] text-zinc-400">拒答准确</div>
-                    <div class="text-sm font-bold text-amber-600 dark:text-amber-400">{{ s.refusalAccuracy }}%</div>
+                    <div class="text-[10px] text-ink-3">拒答准确</div>
+                    <div class="font-mono text-sm font-bold text-ochre mt-0.5 tabular-nums">
+                      {{ s.refusalAccuracy }}%
+                    </div>
                   </div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Per-case breakdown -->
-          <div class="overflow-x-auto rounded-xl border border-[#e6e5e0] dark:border-zinc-800">
+          <!-- 18 题逐题明细表 -->
+          <div class="overflow-x-auto rounded-lg border border-line">
             <table class="w-full text-left text-xs">
-              <thead class="bg-[#faf9f6] dark:bg-zinc-950 text-[11px] text-zinc-500">
+              <thead class="bg-paper-2 text-[11px] text-ink-3 border-b border-line">
                 <tr>
-                  <th class="px-4 py-2.5">ID</th>
-                  <th class="px-4 py-2.5">分类</th>
-                  <th class="px-4 py-2.5">评测问句</th>
-                  <th class="px-4 py-2.5">结果明细（V2 完整策略）</th>
-                  <th class="px-4 py-2.5">耗时</th>
-                  <th class="px-4 py-2.5">状态</th>
+                  <th class="px-4 py-2.5 font-medium">ID</th>
+                  <th class="px-4 py-2.5 font-medium">分类</th>
+                  <th class="px-4 py-2.5 font-medium">评测问句</th>
+                  <th class="px-4 py-2.5 font-medium">结果明细（V2 完整策略）</th>
+                  <th class="px-4 py-2.5 font-medium">耗时</th>
+                  <th class="px-4 py-2.5 font-medium">状态</th>
                 </tr>
               </thead>
-              <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800">
-                <tr v-for="c in evalReport.details" :key="c.id">
-                  <td class="px-4 py-2.5 font-mono text-zinc-500">{{ c.id }}</td>
+              <tbody class="divide-y divide-line">
+                <tr
+                  v-for="c in evalReport.details"
+                  :key="c.id"
+                  class="hover:bg-paper-2/45 transition-colors"
+                >
+                  <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">{{ c.id }}</td>
                   <td class="px-4 py-2.5">
-                    <span class="px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 text-[10px] font-medium">
+                    <span class="px-2 py-0.5 rounded-[4px] border border-line bg-paper text-[10.5px] font-medium text-ink-2 whitespace-nowrap">
                       {{ c.category }}
                     </span>
                   </td>
-                  <td class="px-4 py-2.5 text-zinc-800 dark:text-zinc-200 max-w-md truncate">{{ c.query }}</td>
-                  <td class="px-4 py-2.5 font-mono text-[11px] text-zinc-500">
+                  <td class="px-4 py-2.5 text-ink max-w-md truncate" :title="c.query">
+                    {{ c.query }}
+                  </td>
+                  <td class="px-4 py-2.5 font-mono text-[11px] text-ink-3 tabular-nums">
                     <template v-if="c.category === '权限隔离'">
-                      泄露小节：{{ c.leakedLessons?.length ? c.leakedLessons.join(',') : '0（完美拦截）' }}
+                      泄露小节：{{
+                        c.leakedLessons?.length ? c.leakedLessons.join(',') : '0（完整拦截）'
+                      }}
                     </template>
                     <template v-else-if="c.category === '严谨拒答'">
-                      maxSim={{ c.maxVecSim }} / kw={{ c.maxKwScore }} → {{ c.refused ? '已拒答' : '未拒答' }}
+                      maxSim={{ c.maxVecSim }} / kw={{ c.maxKwScore }} →
+                      {{ c.refused ? '已拒答' : '未拒答' }}
                     </template>
                     <template v-else>
-                      期望 #{{ c.expectedLesson }} · 命中第 {{ c.hitRank ?? '未命中' }} 位 ({{ c.topLessons?.join(',') }})
+                      期望 #{{ c.expectedLesson }} · 命中第 {{ c.hitRank ?? '未命中' }} 位 ({{
+                        c.topLessons?.join(',')
+                      }})
                     </template>
                   </td>
-                  <td class="px-4 py-2.5 font-mono text-zinc-500">{{ c.retrievalMs }}ms</td>
+                  <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">{{ c.retrievalMs }}ms</td>
                   <td class="px-4 py-2.5">
                     <span
                       :class="[
-                        'px-2 py-0.5 rounded-full text-[10px] font-semibold',
+                        'px-2 py-0.5 rounded-[4px] border text-[10px] font-semibold font-mono',
                         c.passed
-                          ? 'bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-rose-50 dark:bg-rose-950 text-rose-700 dark:text-rose-300',
+                          ? 'border-celadon/35 bg-celadon-soft text-celadon'
+                          : 'border-crimson/35 bg-crimson-soft text-crimson',
                       ]"
                     >
                       {{ c.passed ? 'PASS' : 'MISS' }}
@@ -653,70 +791,118 @@ const modeLabel = (mode: string) => {
             </table>
           </div>
         </template>
-      </div>
+      </section>
     </template>
 
-    <!-- TAB 3: Heartbeat Coalescing Benchmark & Telemetry -->
+    <!-- TAB 3: 心跳合并写压测台 -->
     <template v-else>
-      <div class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 space-y-6">
-        <div class="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-50 flex items-center gap-2">
-              <Activity class="w-4 h-4 text-purple-600" />
+      <section class="reveal rounded-lg border border-line bg-surface p-6 space-y-6">
+        <div class="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-line">
+          <div class="space-y-1">
+            <h2 class="font-serif text-lg font-bold text-ink flex items-center gap-2">
+              <Activity class="w-4 h-4 text-vermilion" aria-hidden="true" />
               Java 高频阅读心跳合并写（Write-Behind）与分布式锁压测台
             </h2>
-            <p class="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-              模拟高并发学员心跳上报：先写入 Redis Hash 合并覆盖，再由带 UUID + unlock.lua 分布式锁的定时任务批量落库 PostgreSQL
+            <p class="text-xs text-ink-3 leading-relaxed">
+              模拟高并发学员心跳上报：先写入 Redis Hash 合并覆盖，再由带 UUID + unlock.lua 分布式锁的定时任务批量落库 PostgreSQL。
             </p>
           </div>
           <button
+            type="button"
             @click="handleRunBenchmark"
             :disabled="runningBench"
-            class="px-4 py-2.5 rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold flex items-center gap-2 cursor-pointer"
+            class="h-10 px-4 rounded-lg bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
           >
-            <Loader2 v-if="runningBench" class="w-4 h-4 animate-spin" />
-            <Play v-else class="w-4 h-4" />
-            {{ runningBench ? '正在执行 300 并发压测...' : '运行 300 并发心跳合并写压测' }}
+            <Loader2 v-if="runningBench" class="w-4 h-4 animate-spin" aria-hidden="true" />
+            <Play v-else class="w-3.5 h-3.5" aria-hidden="true" />
+            {{ runningBench ? '正在执行 300 并发压测…' : '运行 300 并发心跳合并写压测' }}
           </button>
         </div>
 
-        <div v-if="benchmarkResult" class="grid grid-cols-2 sm:grid-cols-4 gap-4">
-          <div class="p-4 rounded-2xl bg-purple-50/70 dark:bg-purple-950/30 border border-purple-200/70 dark:border-purple-900">
-            <div class="text-[11px] text-purple-700 dark:text-purple-300">DB 写放大降低</div>
-            <div class="text-2xl font-bold text-purple-800 dark:text-purple-200 mt-1">
+        <!-- 架构链路示意条 -->
+        <div
+          class="p-4 rounded-lg border border-line bg-paper-2/60 flex flex-wrap items-center gap-2.5 text-xs text-ink-2"
+        >
+          <span class="px-2.5 py-1 rounded bg-surface border border-line font-mono text-[11px]">
+            300× 并发阅读心跳
+          </span>
+          <ArrowRight class="w-3.5 h-3.5 text-ink-3 shrink-0" aria-hidden="true" />
+          <span class="px-2.5 py-1 rounded bg-surface border border-line font-mono text-[11px]">
+            Redis Hash 合并写缓冲
+          </span>
+          <ArrowRight class="w-3.5 h-3.5 text-ink-3 shrink-0" aria-hidden="true" />
+          <span
+            class="px-2.5 py-1 rounded bg-mineral-soft border border-mineral/30 text-mineral font-mono text-[11px]"
+          >
+            UUID + unlock.lua 分布式锁
+          </span>
+          <ArrowRight class="w-3.5 h-3.5 text-ink-3 shrink-0" aria-hidden="true" />
+          <span
+            class="px-2.5 py-1 rounded bg-celadon-soft border border-celadon/35 text-celadon font-mono text-[11px]"
+          >
+            PostgreSQL 批量落库
+          </span>
+        </div>
+
+        <!-- 压测结果账册 -->
+        <div
+          v-if="benchmarkResult"
+          class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 rounded-lg border border-line divide-y sm:divide-y-0 sm:divide-x divide-line overflow-hidden bg-paper/50"
+        >
+          <div class="p-5 border-t-2 border-t-vermilion bg-surface space-y-1.5">
+            <div class="text-[11px] text-vermilion-ink font-medium">DB 写放大降低</div>
+            <div class="font-serif text-3xl font-bold text-ink tabular-nums">
               {{ benchmarkResult.writeReductionPercent }}%
             </div>
-            <div class="text-[10px] text-zinc-500 mt-0.5">
+            <div class="text-[11px] font-mono text-ink-3 tabular-nums">
               {{ benchmarkResult.totalRequests }} 次请求 → {{ benchmarkResult.dbRowsFlushed }} 次落库
             </div>
           </div>
 
-          <div class="p-4 rounded-2xl bg-[#faf9f6] dark:bg-zinc-950 border border-[#e6e5e0] dark:border-zinc-800">
-            <div class="text-[11px] text-zinc-500">合并写吞吐量</div>
-            <div class="text-2xl font-bold text-zinc-900 dark:text-zinc-50 mt-1">
-              {{ benchmarkResult.qps }} <span class="text-xs font-normal">QPS</span>
+          <div class="p-5 space-y-1.5">
+            <div class="text-[11px] text-ink-3">合并写吞吐量</div>
+            <div class="font-serif text-3xl font-bold text-ink tabular-nums">
+              {{ benchmarkResult.qps }}
+              <span class="font-mono text-xs font-normal text-ink-3">QPS</span>
             </div>
-            <div class="text-[10px] text-zinc-400 mt-0.5">总耗时 {{ benchmarkResult.totalElapsedMs }} ms</div>
+            <div class="text-[11px] font-mono text-ink-3 tabular-nums">
+              总耗时 {{ benchmarkResult.totalElapsedMs }} ms
+            </div>
           </div>
 
-          <div class="p-4 rounded-2xl bg-[#faf9f6] dark:bg-zinc-950 border border-[#e6e5e0] dark:border-zinc-800">
-            <div class="text-[11px] text-zinc-500">P95 / P99 延迟</div>
-            <div class="text-2xl font-bold text-zinc-900 dark:text-zinc-50 mt-1">
-              {{ benchmarkResult.p95LatencyMs }} / {{ benchmarkResult.p99LatencyMs }}
-              <span class="text-xs font-normal">ms</span>
+          <div class="p-5 space-y-1.5">
+            <div class="text-[11px] text-ink-3">P95 / P99 延迟</div>
+            <div class="font-serif text-3xl font-bold text-ink tabular-nums">
+              {{ benchmarkResult.p95LatencyMs }}/{{ benchmarkResult.p99LatencyMs }}
+              <span class="font-mono text-xs font-normal text-ink-3">ms</span>
             </div>
-            <div class="text-[10px] text-zinc-400 mt-0.5">均值 {{ benchmarkResult.avgLatencyMs }} ms</div>
+            <div class="text-[11px] font-mono text-ink-3 tabular-nums">
+              均值 {{ benchmarkResult.avgLatencyMs }} ms
+            </div>
           </div>
 
-          <div class="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900">
-            <div class="text-[11px] text-emerald-700 dark:text-emerald-300">并发安全机制</div>
-            <div class="text-sm font-bold text-emerald-800 dark:text-emerald-200 mt-1 flex items-center gap-1">
-              <ShieldCheck class="w-4 h-4" /> Lua 分布式锁
+          <div class="p-5 space-y-1.5">
+            <div class="text-[11px] text-celadon font-medium">并发安全机制</div>
+            <div class="font-serif text-lg font-bold text-ink pt-1 flex items-center gap-1.5">
+              <ShieldCheck class="w-4 h-4 text-celadon shrink-0" aria-hidden="true" />
+              Lua 分布式锁
             </div>
-            <div class="text-[10px] text-zinc-500 mt-0.5">UUID + unlock.lua 防多实例重刷</div>
+            <div class="text-[11px] text-ink-3">
+              UUID 归属校验 + 原子释放，防止多实例重刷
+            </div>
           </div>
         </div>
-      </div>
+
+        <div
+          v-else
+          class="py-12 text-center border border-dashed border-line-strong rounded-lg bg-paper/45 space-y-1.5"
+        >
+          <div class="font-serif text-sm font-semibold text-ink">就绪：等待压测触发</div>
+          <p class="text-xs text-ink-3">
+            点击右上角按钮模拟 10 位学员并发发送 300 次阅读心跳，实时观测 Redis Write-Behind 削峰效果。
+          </p>
+        </div>
+      </section>
     </template>
   </main>
 </template>
