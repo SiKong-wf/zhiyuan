@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue';
+import { ref, onMounted, onUnmounted } from 'vue';
 import {
   X,
-  Sparkles,
+  GraduationCap,
   CheckCircle2,
   XCircle,
   Loader2,
@@ -48,7 +48,17 @@ const loadQuiz = async () => {
   }
 };
 
-onMounted(() => loadQuiz());
+const onKeydown = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') emit('close');
+};
+
+onMounted(() => {
+  loadQuiz();
+  document.addEventListener('keydown', onKeydown);
+});
+onUnmounted(() => {
+  document.removeEventListener('keydown', onKeydown);
+});
 
 const handleSubmit = async () => {
   grading.value = true;
@@ -75,112 +85,147 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
 </script>
 
 <template>
-  <div class="fixed inset-0 z-50 bg-black/45 backdrop-blur-xs flex items-center justify-center p-4">
+  <div
+    class="fixed inset-0 z-60 bg-scrim backdrop-blur-[2px] flex items-center justify-center p-4"
+    @click.self="emit('close')"
+  >
     <div
-      class="w-full max-w-2xl max-h-[86vh] rounded-3xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-950 shadow-2xl flex flex-col overflow-hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="quiz-modal-title"
+      class="animate-modal-in w-full max-w-2xl max-h-[86dvh] rounded-xl border border-line border-t-2 border-t-vermilion bg-surface shadow-[0_24px_64px_-20px_rgba(28,26,22,0.45)] flex flex-col overflow-hidden"
     >
-      <!-- Header -->
-      <div
-        class="px-6 py-4 border-b border-[#e6e5e0] dark:border-zinc-800 flex items-center justify-between"
-      >
-        <div class="flex items-center gap-2.5">
+      <!-- 抬头 -->
+      <div class="px-6 py-4 border-b border-line flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3 min-w-0">
           <div
-            class="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-400 flex items-center justify-center"
+            aria-hidden="true"
+            class="w-9 h-9 rounded-lg bg-vermilion-soft border border-vermilion/25 text-vermilion flex items-center justify-center shrink-0"
           >
-            <Sparkles class="w-4 h-4" />
+            <GraduationCap class="w-4 h-4" />
           </div>
-          <div>
-            <h3 class="text-sm font-bold text-zinc-900 dark:text-zinc-50">
-              AI 随堂自测 · {{ lessonTitle }}
+          <div class="min-w-0">
+            <h3 id="quiz-modal-title" class="font-serif text-[16px] font-bold text-ink truncate">
+              随堂自测 · {{ lessonTitle }}
             </h3>
-            <p class="text-[11px] text-zinc-400">
-              基于本节讲义实时出题，错题可一键沉淀至个人私有向量库
+            <p class="text-[11px] text-ink-3 mt-0.5">
+              基于本节讲义实时命题，错题可一键沉淀至个人私有向量库
             </p>
           </div>
         </div>
         <button
+          type="button"
           @click="emit('close')"
-          class="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 cursor-pointer"
+          aria-label="关闭随堂自测"
+          class="p-1.5 rounded-md text-ink-3 hover:text-ink hover:bg-paper-2 transition-colors cursor-pointer shrink-0"
         >
-          <X class="w-4 h-4" />
+          <X class="w-4 h-4" aria-hidden="true" />
         </button>
       </div>
 
-      <!-- Body -->
-      <div class="flex-1 overflow-y-auto p-6 space-y-5">
-        <div v-if="loading" class="py-16 flex flex-col items-center justify-center gap-3 text-zinc-500">
-          <Loader2 class="w-7 h-7 animate-spin text-indigo-600" />
-          <div class="text-xs">DeepSeek 正在研读本节讲义并生成 3 道针对性考题...</div>
+      <!-- 试题主体 -->
+      <div class="flex-1 overflow-y-auto px-6 py-5 space-y-5 bg-paper/45">
+        <div
+          v-if="loading"
+          role="status"
+          aria-busy="true"
+          class="py-16 flex flex-col items-center justify-center gap-3 text-ink-3"
+        >
+          <Loader2 class="w-6 h-6 animate-spin text-vermilion" aria-hidden="true" />
+          <div class="text-xs">正在研读本节讲义并拟定 3 道针对性考题…</div>
         </div>
 
         <div
           v-else-if="error"
-          class="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300 space-y-2"
+          role="alert"
+          class="p-4 rounded-lg border border-crimson/35 bg-crimson-soft text-xs text-crimson space-y-3"
         >
-          <div>{{ error }}</div>
+          <div class="leading-relaxed">{{ error }}</div>
           <button
+            type="button"
             @click="loadQuiz"
-            class="px-3 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-medium cursor-pointer"
+            class="h-8 px-3.5 rounded-md bg-ink text-paper hover:bg-vermilion hover:text-white text-xs font-medium transition-colors cursor-pointer"
           >
-            重新生成
+            重新生成试题
           </button>
         </div>
 
         <template v-else>
-          <!-- Score Banner -->
+          <!-- 批改成绩账单 -->
           <div
             v-if="gradeResult"
-            class="p-4 rounded-2xl bg-gradient-to-r from-indigo-50 to-violet-50 dark:from-indigo-950/60 dark:to-violet-950/60 border border-indigo-200/70 dark:border-indigo-800 flex items-center justify-between"
+            class="p-4 rounded-lg border border-line bg-surface flex flex-wrap items-center justify-between gap-4"
+            :class="
+              gradeResult.accuracyPercent >= 60
+                ? 'border-l-2 border-l-celadon'
+                : 'border-l-2 border-l-ochre'
+            "
           >
-            <div>
-              <div class="text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                本节自测完成！得分：{{ gradeResult.score }} / {{ gradeResult.total }}（正确率 {{ gradeResult.accuracyPercent }}%）
+            <div class="space-y-1">
+              <div class="flex items-baseline gap-2.5">
+                <span class="font-serif text-lg font-bold text-ink tabular-nums">
+                  得分 {{ gradeResult.score }} / {{ gradeResult.total }}
+                </span>
+                <span
+                  :class="[
+                    'font-mono text-xs font-semibold px-1.5 py-px rounded-[4px] tabular-nums',
+                    gradeResult.accuracyPercent >= 60
+                      ? 'bg-celadon-soft text-celadon'
+                      : 'bg-ochre-soft text-ochre',
+                  ]"
+                >
+                  正确率 {{ gradeResult.accuracyPercent }}%
+                </span>
               </div>
-              <div class="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-                将错题或薄弱点收入「个人错题本」后，AI 助教下次答疑会自动联动提醒（仅本人可见）
+              <div class="text-[11px] text-ink-3">
+                将薄弱项收入「个人错题本」后，AI 助教下次答疑会自动联动提醒（仅本人可见）
               </div>
             </div>
+
             <button
+              type="button"
               @click="loadQuiz"
-              class="px-3 py-1.5 rounded-xl bg-white dark:bg-zinc-900 border border-indigo-200 dark:border-indigo-800 text-xs font-medium text-indigo-600 dark:text-indigo-300 flex items-center gap-1 cursor-pointer shrink-0"
+              class="h-8 px-3 rounded-md border border-line-strong bg-paper hover:border-vermilion hover:text-vermilion text-xs font-medium text-ink inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
             >
-              <RefreshCw class="w-3.5 h-3.5" />
+              <RefreshCw class="w-3.5 h-3.5" aria-hidden="true" />
               再出一套
             </button>
           </div>
 
-          <!-- Questions -->
+          <!-- 题目列表 -->
           <div
             v-for="(q, idx) in questions"
             :key="q.id"
-            class="rounded-2xl border border-[#e6e5e0] dark:border-zinc-800 bg-[#faf9f6] dark:bg-zinc-900/60 p-4 space-y-3"
+            class="rounded-lg border border-line bg-surface p-4 space-y-3.5"
           >
-            <div class="flex items-start justify-between gap-2">
-              <div class="text-xs font-semibold text-zinc-900 dark:text-zinc-100 leading-relaxed">
+            <div class="flex items-start justify-between gap-3">
+              <div class="text-[13px] font-medium text-ink leading-relaxed">
                 <span
-                  class="inline-block mr-2 px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px]"
+                  class="inline-flex items-center gap-1 mr-2 px-1.5 py-0.5 rounded-[4px] border border-vermilion/30 bg-vermilion-soft text-vermilion-ink text-[10.5px] font-mono tabular-nums"
                 >
-                  {{ q.type === 'SINGLE_CHOICE' ? '单选' : '实战简答' }} {{ idx + 1 }}
+                  {{ String(idx + 1).padStart(2, '0') }} ·
+                  {{ q.type === 'SINGLE_CHOICE' ? '单选' : '简答' }}
                 </span>
                 {{ q.question }}
               </div>
               <span
-                class="px-2 py-0.5 rounded-full bg-zinc-200/70 dark:bg-zinc-800 text-[10px] text-zinc-500 shrink-0"
+                class="px-2 py-0.5 rounded-[4px] border border-line bg-paper-2 text-[10.5px] text-ink-3 shrink-0"
               >
                 {{ q.knowledgePoint }}
               </span>
             </div>
 
-            <!-- Options for single choice -->
+            <!-- 单选题选项 -->
             <div v-if="q.type === 'SINGLE_CHOICE'" class="space-y-1.5">
               <label
                 v-for="opt in q.options"
                 :key="opt"
                 :class="[
-                  'flex items-center gap-2.5 px-3 py-2 rounded-xl border text-xs transition-colors cursor-pointer',
+                  'flex items-center gap-2.5 px-3 py-2 rounded-md border text-xs transition-colors cursor-pointer',
                   answers[String(q.id)] === opt.slice(0, 1)
-                    ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-100 font-medium'
-                    : 'border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-300 hover:border-indigo-300',
+                    ? 'border-vermilion bg-vermilion-soft/70 text-ink font-medium'
+                    : 'border-line bg-paper hover:border-line-strong text-ink-2',
+                  gradeResult ? 'opacity-90 cursor-default' : '',
                 ]"
               >
                 <input
@@ -189,84 +234,88 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
                   :value="opt.slice(0, 1)"
                   :disabled="Boolean(gradeResult)"
                   v-model="answers[String(q.id)]"
-                  class="accent-indigo-600"
+                  class="accent-[var(--vermilion)]"
                 />
-                <span>{{ opt }}</span>
+                <span class="leading-relaxed">{{ opt }}</span>
               </label>
             </div>
 
-            <!-- Textarea for short answer -->
+            <!-- 简答题输入 -->
             <textarea
               v-else
               v-model="answers[String(q.id)]"
               :disabled="Boolean(gradeResult)"
               rows="3"
-              placeholder="结合本节讲义写下你的核心思路..."
-              class="w-full rounded-xl border border-[#e6e5e0] dark:border-zinc-800 bg-white dark:bg-zinc-950 p-3 text-xs text-zinc-800 dark:text-zinc-100 focus:outline-none focus:border-indigo-400"
+              aria-label="简答题作答"
+              placeholder="结合本节讲义写下你的核心思路…"
+              class="w-full rounded-md border border-line bg-paper p-3 text-xs text-ink placeholder:text-ink-3 focus:outline-none focus:border-vermilion leading-relaxed resize-y"
             />
 
-            <!-- Per-question grading result -->
+            <!-- 逐题解析 -->
             <template v-if="gradeResult">
               <div
                 v-for="r in gradeResult.results.filter((x) => x.id === q.id)"
                 :key="r.id"
                 :class="[
-                  'p-3 rounded-xl border text-xs space-y-2',
+                  'p-3.5 rounded-md border border-l-2 text-xs space-y-2',
                   r.correct
-                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900'
-                    : 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900',
+                    ? 'border-celadon/30 border-l-celadon bg-celadon-soft/60'
+                    : 'border-ochre/35 border-l-ochre bg-ochre-soft/60',
                 ]"
               >
-                <div class="flex items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                   <div
                     :class="[
-                      'font-semibold flex items-center gap-1.5',
-                      r.correct ? 'text-emerald-700 dark:text-emerald-300' : 'text-amber-800 dark:text-amber-300',
+                      'font-semibold inline-flex items-center gap-1.5',
+                      r.correct ? 'text-celadon' : 'text-ochre',
                     ]"
                   >
-                    <CheckCircle2 v-if="r.correct" class="w-4 h-4" />
-                    <XCircle v-else class="w-4 h-4" />
-                    {{ r.correct ? '回答正确！' : `参考答案：${r.correctAnswer}` }}
+                    <CheckCircle2 v-if="r.correct" class="w-4 h-4" aria-hidden="true" />
+                    <XCircle v-else class="w-4 h-4" aria-hidden="true" />
+                    {{ r.correct ? '回答正确' : `参考答案：${r.correctAnswer}` }}
                   </div>
                   <button
+                    type="button"
                     @click="saveToWrongBook(r)"
                     :disabled="savedNoteIds.has(r.id)"
                     :class="[
-                      'px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1 cursor-pointer transition-colors',
+                      'h-7 px-2.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer',
                       savedNoteIds.has(r.id)
-                        ? 'bg-purple-100 dark:bg-purple-950 text-purple-700 dark:text-purple-300'
-                        : 'bg-purple-600 hover:bg-purple-700 text-white',
+                        ? 'border border-mineral/35 bg-mineral-soft text-mineral cursor-default'
+                        : 'bg-mineral text-white hover:opacity-90',
                     ]"
                   >
-                    <Check v-if="savedNoteIds.has(r.id)" class="w-3 h-3" />
-                    <BookmarkPlus v-else class="w-3 h-3" />
+                    <Check v-if="savedNoteIds.has(r.id)" class="w-3 h-3" aria-hidden="true" />
+                    <BookmarkPlus v-else class="w-3 h-3" aria-hidden="true" />
                     {{ savedNoteIds.has(r.id) ? '已收入私有错题本' : '收入个人错题本' }}
                   </button>
                 </div>
-                <p class="text-zinc-600 dark:text-zinc-300 leading-relaxed">{{ r.explanation }}</p>
+                <p class="text-ink-2 leading-relaxed">{{ r.explanation }}</p>
               </div>
             </template>
           </div>
         </template>
       </div>
 
-      <!-- Footer -->
+      <!-- 底部提交栏 -->
       <div
         v-if="!loading && !error && !gradeResult"
-        class="px-6 py-3.5 border-t border-[#e6e5e0] dark:border-zinc-800 flex justify-end gap-2"
+        class="px-6 py-3.5 border-t border-line bg-surface flex items-center justify-end gap-2.5"
       >
         <button
+          type="button"
           @click="emit('close')"
-          class="px-4 py-2 rounded-xl border border-[#e6e5e0] dark:border-zinc-800 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer"
+          class="h-9 px-4 rounded-lg border border-line bg-paper text-xs font-medium text-ink-2 hover:border-line-strong hover:text-ink transition-colors cursor-pointer"
         >
           稍后再测
         </button>
         <button
+          type="button"
           @click="handleSubmit"
           :disabled="grading"
-          class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          class="h-9 px-5 rounded-lg bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
         >
-          <Loader2 v-if="grading" class="w-3.5 h-3.5 animate-spin" />
+          <Loader2 v-if="grading" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
           提交并由 AI 批改
         </button>
       </div>
