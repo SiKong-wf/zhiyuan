@@ -38,11 +38,11 @@ const resumeCourse = computed(() =>
     : null
 );
 
-const totalCompletedLessons = computed(() =>
-  props.courses.reduce((sum, c) => sum + c.completedLessons, 0)
+const unlockedCoursesCount = computed(
+  () => props.courses.filter((c) => c.isFree || c.purchased).length
 );
-const totalLessonsCount = computed(() =>
-  props.courses.reduce((sum, c) => sum + c.totalLessons, 0)
+const inProgressCoursesCount = computed(
+  () => props.courses.filter((c) => c.completedLessons > 0 || c.lastReadPercent > 0).length
 );
 
 const progressPct = (c: CourseSummary) =>
@@ -87,7 +87,7 @@ const openCourseEntry = (course: CourseSummary) => {
           >，告别脱离讲义的泛泛回答。
         </p>
 
-        <!-- 极简阅读统计行 -->
+        <!-- 书架维度概览（按卷统计，不跨专栏混算小节） -->
         <div
           v-if="!loading && courses.length > 0"
           class="pt-1 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-ink-3"
@@ -99,10 +99,13 @@ const openCourseEntry = (course: CourseSummary) => {
           </span>
           <span class="inline-flex items-center gap-2">
             <span class="w-1.5 h-1.5 rounded-full bg-celadon" aria-hidden="true" />
-            已学小节
-            <strong class="font-mono text-ink tabular-nums">
-              {{ totalCompletedLessons }}/{{ totalLessonsCount }}
-            </strong>
+            可读专栏
+            <strong class="font-mono text-ink tabular-nums">{{ unlockedCoursesCount }}</strong> 卷
+          </span>
+          <span v-if="inProgressCoursesCount > 0" class="inline-flex items-center gap-2">
+            <span class="w-1.5 h-1.5 rounded-full bg-ochre" aria-hidden="true" />
+            在读
+            <strong class="font-mono text-ink tabular-nums">{{ inProgressCoursesCount }}</strong> 卷
           </span>
         </div>
       </div>
@@ -135,19 +138,24 @@ const openCourseEntry = (course: CourseSummary) => {
               继续上次阅读
             </span>
             <span class="font-mono text-ink-2 tabular-nums">
-              {{ currentProgress.readPercent ?? 0 }}%
+              本节阅读 {{ currentProgress.readPercent ?? 0 }}%
             </span>
           </div>
 
           <div class="mt-4 font-serif text-xl font-bold leading-snug text-ink">
             {{ resumeCourse.title }}
           </div>
-          <div
-            v-if="currentProgress.activeHeading"
-            class="mt-1.5 text-xs text-ink-3 truncate"
-            :title="currentProgress.activeHeading"
-          >
-            上次读到：{{ currentProgress.activeHeading }}
+          <div class="mt-1.5 flex items-center justify-between gap-3 text-xs text-ink-3">
+            <span
+              v-if="currentProgress.activeHeading"
+              class="truncate"
+              :title="currentProgress.activeHeading"
+            >
+              上次读到：{{ currentProgress.activeHeading }}
+            </span>
+            <span class="font-mono tabular-nums shrink-0 text-ink-2">
+              本卷 {{ resumeCourse.completedLessons }}/{{ resumeCourse.totalLessons }} 节
+            </span>
           </div>
 
           <div class="mt-5 h-[3px] bg-paper-3 overflow-hidden">
