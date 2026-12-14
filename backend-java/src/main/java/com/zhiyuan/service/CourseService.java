@@ -14,9 +14,11 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -371,15 +373,25 @@ public class CourseService {
         m.put("totalLessons", job.getTotalLessons());
         m.put("processedLessons", job.getProcessedLessons());
         m.put("fileName", job.getFileName());
-        m.put("sourceFormat", job.getSourceFormat());
         m.put("status", job.getStatus());
-        m.put("parentCount", job.getParentCount());
         m.put("childCount", job.getChildCount());
         m.put("elapsedMs", job.getElapsedMs());
         m.put("errorMessage", job.getErrorMessage());
         m.put("createdAt", job.getCreatedAt());
         m.put("updatedAt", job.getUpdatedAt());
         return m;
+    }
+
+    private String validateMarkdownFile(MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "上传文件不能为空");
+        }
+        String originalName = file.getOriginalFilename() != null ? file.getOriginalFilename().trim() : "";
+        String lower = originalName.toLowerCase(Locale.ROOT);
+        if (!lower.endsWith(".md") && !lower.endsWith(".markdown")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "仅支持上传 Markdown (.md / .markdown) 文档");
+        }
+        return originalName;
     }
 
     @Transactional
@@ -392,9 +404,7 @@ public class CourseService {
         courseRepository.findById(courseId)
                 .orElseThrow(() -> new IllegalArgumentException("Course not found: " + courseId));
 
-        String originalName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "book.pdf";
-        String lower = originalName.toLowerCase(Locale.ROOT);
-        String format = lower.endsWith(".pdf") ? "PDF" : (lower.endsWith(".txt") ? "TEXT" : "MARKDOWN");
+        String originalName = validateMarkdownFile(file);
         String normalizedMode = "REPLACE".equalsIgnoreCase(importMode) ? "REPLACE" : "APPEND";
 
         Path dir = Path.of(uploadDir).toAbsolutePath().normalize();
@@ -409,7 +419,6 @@ public class CourseService {
         parentJob.setLessonId(null);
         parentJob.setJobType("BOOK_IMPORT");
         parentJob.setFileName(originalName);
-        parentJob.setSourceFormat(format);
         parentJob.setStatus("PENDING");
         parentJob.setTotalLessons(0);
         parentJob.setProcessedLessons(0);
@@ -420,19 +429,17 @@ public class CourseService {
         event.put("courseId", courseId);
         event.put("jobId", parentJob.getId());
         event.put("filePath", targetPath.toString());
-        event.put("sourceFormat", format);
         event.put("importMode", normalizedMode);
         event.put("freeFirstLesson", freeFirstLesson);
 
         String eventId = outboxService.enqueueAndTryPublish(
-                ragExchange, bookImportRoutingKey, "COURSE", courseId, event
+                ragExchange, bookImportRoutingKey, event
         );
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("jobId", parentJob.getId());
         resp.put("courseId", courseId);
         resp.put("fileName", originalName);
-        resp.put("sourceFormat", format);
         resp.put("importMode", normalizedMode);
         resp.put("freeFirstLesson", freeFirstLesson);
         resp.put("status", parentJob.getStatus());
@@ -472,7 +479,7 @@ public class CourseService {
         event.put("force", true);
 
         String eventId = outboxService.enqueueAndTryPublish(
-                ragExchange, updatedRoutingKey, "LESSON", job.getLessonId(), event
+                ragExchange, updatedRoutingKey, event
         );
 
         return Map.of(
@@ -507,7 +514,6 @@ public class CourseService {
         job.setCourseId(lesson.getCourseId());
         job.setLessonId(lesson.getId());
         job.setFileName(lesson.getTitle() + ".md");
-        job.setSourceFormat("MARKDOWN");
         job.setStatus("PENDING");
         job = ingestJobRepository.save(job);
 
@@ -519,7 +525,7 @@ public class CourseService {
         event.put("jobId", job.getId());
 
         String eventId = outboxService.enqueueAndTryPublish(
-                ragExchange, updatedRoutingKey, "LESSON", lesson.getId(), event
+                ragExchange, updatedRoutingKey, event
         );
         outboxService.recordAudit(null, "LESSON_UPDATED", "LESSON", lesson.getId(), Map.of(
                 "courseId", lesson.getCourseId(),
@@ -544,29 +550,18 @@ public class CourseService {
     public Map<String, Object> uploadLessonDocument(Long lessonId, MultipartFile file) throws Exception {
         Lesson lesson = lessonRepository.findById(lessonId)
                 .orElseThrow(() -> new IllegalArgumentException("Lesson not found: " + lessonId));
-        String originalName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "upload.md";
-        String lower = originalName.toLowerCase(Locale.ROOT);
-        String format = lower.endsWith(".pdf") ? "PDF" : (lower.endsWith(".txt") ? "TEXT" : "MARKDOWN");
+        String originalName = validateMarkdownFile(file);
 
-        Path dir = Path.of(uploadDir).toAbsolutePath().normalize();
-        Files.createDirectories(dir);
-        String safeFileName = "lesson-" + lessonId + "-" + System.currentTimeMillis() + "-" + originalName.replaceAll("[^a-zA-Z0-9._\\-\\u4e00-\\u9fff]", "_");
-        Path targetPath = dir.resolve(safeFileName);
-        file.transferTo(targetPath.toFile());
-
-        if (!"PDF".equals(format)) {
-            String textContent = Files.readString(targetPath, StandardCharsets.UTF_8);
-            lesson.setMarkdownContent(textContent);
-            lesson.setContentHash(sha256(lesson.getTitle() + "|" + lesson.getIsFree() + "|" + textContent));
-            lesson.setUpdatedAt(OffsetDateTime.now());
-            lessonRepository.save(lesson);
-        }
+        String textContent = new String(file.getBytes(), StandardCharsets.UTF_8);
+        lesson.setMarkdownContent(textContent);
+        lesson.setContentHash(sha256(lesson.getTitle() + "|" + lesson.getIsFree() + "|" + textContent));
+        lesson.setUpdatedAt(OffsetDateTime.now());
+        lessonRepository.save(lesson);
 
         RagIngestJob job = new RagIngestJob();
         job.setCourseId(lesson.getCourseId());
         job.setLessonId(lesson.getId());
         job.setFileName(originalName);
-        job.setSourceFormat(format);
         job.setStatus("PENDING");
         job = ingestJobRepository.save(job);
 
@@ -575,19 +570,16 @@ public class CourseService {
         event.put("lessonId", lesson.getId());
         event.put("courseId", lesson.getCourseId());
         event.put("jobId", job.getId());
-        event.put("sourceFormat", format);
-        event.put("filePath", targetPath.toString());
         event.put("force", true);
 
         String eventId = outboxService.enqueueAndTryPublish(
-                ragExchange, updatedRoutingKey, "LESSON", lesson.getId(), event
+                ragExchange, updatedRoutingKey, event
         );
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("jobId", job.getId());
         resp.put("lessonId", lessonId);
         resp.put("fileName", originalName);
-        resp.put("sourceFormat", format);
         resp.put("status", job.getStatus());
         resp.put("mqPublished", true);
         resp.put("outboxEventId", eventId);

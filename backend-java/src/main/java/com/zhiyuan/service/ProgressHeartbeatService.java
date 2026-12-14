@@ -6,13 +6,18 @@ import com.zhiyuan.repository.UserLessonProgressRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.jdbc.core.BatchPreparedStatementSetter;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
@@ -51,16 +56,20 @@ public class ProgressHeartbeatService {
     private final StringRedisTemplate redisTemplate;
     private final UserLessonProgressRepository progressRepository;
     private final JdbcTemplate jdbcTemplate;
+    private final TransactionTemplate batchTransactionTemplate;
     private final DefaultRedisScript<Long> unlockScript;
 
     public ProgressHeartbeatService(
             StringRedisTemplate redisTemplate,
             UserLessonProgressRepository progressRepository,
-            JdbcTemplate jdbcTemplate
+            JdbcTemplate jdbcTemplate,
+            PlatformTransactionManager transactionManager
     ) {
         this.redisTemplate = redisTemplate;
         this.progressRepository = progressRepository;
         this.jdbcTemplate = jdbcTemplate;
+        this.batchTransactionTemplate = new TransactionTemplate(transactionManager);
+        this.batchTransactionTemplate.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.unlockScript = new DefaultRedisScript<>();
         this.unlockScript.setLocation(new ClassPathResource("lua/unlock.lua"));
         this.unlockScript.setResultType(Long.class);
@@ -115,11 +124,13 @@ public class ProgressHeartbeatService {
     }
 
     /**
-     * Enterprise dual-buffer RENAME + PostgreSQL native batch UPSERT protected by distributed lock + unlock.lua.
-     * Eliminates both SMEMBERS->SREM concurrent heartbeat loss and N+1 ORM flush bottlenecks.
+     * Enterprise dual-buffer RENAME + per-batch PostgreSQL native UPSERT protected by distributed lock + unlock.lua.
+     * Each batch (up to BATCH_SIZE) runs in its own isolated transaction:
+     * - Prevents holding a DB connection during Redis lock/read phases and works even on self-invocation (benchmark).
+     * - Failed batches restore only their own entries back to the dirty set without rolling back succeeded batches.
+     * - DataIntegrityViolationException falls back to row-by-row isolation so one poison-pill row cannot block 499 valid rows.
      */
     @Scheduled(fixedDelay = 30000)
-    @Transactional
     public int flushDirtyProgressToDatabase() {
         String lockToken = UUID.randomUUID().toString();
         Boolean acquired;
@@ -134,6 +145,9 @@ public class ProgressHeartbeatService {
 
         String flushingKey = FLUSHING_SET_PREFIX + lockToken.substring(0, 8);
         int flushed = 0;
+        int discardedPoisonRows = 0;
+        Set<String> failedEntries = new LinkedHashSet<>();
+        boolean batchesStarted = false;
         try {
             if (!Boolean.TRUE.equals(redisTemplate.hasKey(DIRTY_SET_KEY))) {
                 return 0;
@@ -174,23 +188,61 @@ public class ProgressHeartbeatService {
                 }
             }
 
+            batchesStarted = true;
             for (int start = 0; start < rowsToUpsert.size(); start += BATCH_SIZE) {
-                List<ProgressRow> batch = rowsToUpsert.subList(start, Math.min(start + BATCH_SIZE, rowsToUpsert.size()));
-                executeNativeBatchUpsert(batch);
-                flushed += batch.size();
+                int end = Math.min(start + BATCH_SIZE, rowsToUpsert.size());
+                List<ProgressRow> batch = rowsToUpsert.subList(start, end);
+                try {
+                    batchTransactionTemplate.executeWithoutResult(status -> executeNativeBatchUpsert(batch));
+                    flushed += batch.size();
+                    removeEntriesFromTempSet(flushingKey, batch);
+                } catch (DataIntegrityViolationException dive) {
+                    // Batch rolled back; isolate poison-pill rows individually so valid rows in the same batch still persist
+                    log.warn("Batch [{}-{}) hit data integrity error, isolating row-by-row: {}", start, end, dive.getMessage());
+                    IsolationOutcome outcome = isolateBatchRowByRow(batch, flushingKey, failedEntries);
+                    flushed += outcome.flushed();
+                    discardedPoisonRows += outcome.discarded();
+                    if (outcome.dbUnavailable()) {
+                        addEntriesToFailed(rowsToUpsert.subList(end, rowsToUpsert.size()), failedEntries);
+                        break;
+                    }
+                } catch (DataAccessResourceFailureException darfe) {
+                    // Database connection unavailable: fail fast and restore current + remaining batches for next cycle
+                    log.error("Database unavailable at batch [{}-{}), deferring remaining {} rows: {}",
+                            start, end, rowsToUpsert.size() - start, darfe.getMessage());
+                    addEntriesToFailed(rowsToUpsert.subList(start, rowsToUpsert.size()), failedEntries);
+                    break;
+                } catch (Exception batchEx) {
+                    // Transient error on this batch only: roll back this batch, restore its entries, continue next batch
+                    log.error("Batch [{}-{}) flush failed, restoring {} entries for retry: {}",
+                            start, end, batch.size(), batchEx.getMessage());
+                    addEntriesToFailed(batch, failedEntries);
+                }
             }
 
+            if (!failedEntries.isEmpty()) {
+                redisTemplate.opsForSet().add(DIRTY_SET_KEY, failedEntries.toArray(new String[0]));
+            }
             redisTemplate.delete(flushingKey);
+
             if (flushed > 0) {
                 redisTemplate.opsForValue().increment(METRIC_DB_FLUSHES_KEY, flushed);
-                log.info("Dual-buffer batch UPSERT flushed {} snapshots to PostgreSQL (lock={})", flushed, lockToken.substring(0, 8));
+                log.info("Dual-buffer per-batch UPSERT finished: flushed={}, deferred={}, discardedPoison={} (lock={})",
+                        flushed, failedEntries.size(), discardedPoisonRows, lockToken.substring(0, 8));
+            } else if (!failedEntries.isEmpty() || discardedPoisonRows > 0) {
+                log.warn("Dual-buffer per-batch UPSERT flushed 0 rows: deferred={}, discardedPoison={} (lock={})",
+                        failedEntries.size(), discardedPoisonRows, lockToken.substring(0, 8));
             }
         } catch (Exception e) {
-            log.error("Batch progress flush failed, restoring entries to dirty set: {}", e.getMessage());
+            log.error("Progress flush aborted unexpectedly, restoring entries to dirty set: {}", e.getMessage());
             try {
-                Set<String> rollbackEntries = redisTemplate.opsForSet().members(flushingKey);
-                if (rollbackEntries != null && !rollbackEntries.isEmpty()) {
-                    redisTemplate.opsForSet().add(DIRTY_SET_KEY, rollbackEntries.toArray(new String[0]));
+                if (!batchesStarted) {
+                    Set<String> rollbackEntries = redisTemplate.opsForSet().members(flushingKey);
+                    if (rollbackEntries != null && !rollbackEntries.isEmpty()) {
+                        redisTemplate.opsForSet().add(DIRTY_SET_KEY, rollbackEntries.toArray(new String[0]));
+                    }
+                } else if (!failedEntries.isEmpty()) {
+                    redisTemplate.opsForSet().add(DIRTY_SET_KEY, failedEntries.toArray(new String[0]));
                 }
                 redisTemplate.delete(flushingKey);
             } catch (Exception ignored) {
@@ -204,6 +256,53 @@ public class ProgressHeartbeatService {
         }
         return flushed;
     }
+
+    private IsolationOutcome isolateBatchRowByRow(
+            List<ProgressRow> batch,
+            String flushingKey,
+            Set<String> failedEntries
+    ) {
+        int rowFlushed = 0;
+        int discarded = 0;
+        for (int i = 0; i < batch.size(); i++) {
+            ProgressRow row = batch.get(i);
+            try {
+                batchTransactionTemplate.executeWithoutResult(status -> executeNativeBatchUpsert(List.of(row)));
+                rowFlushed++;
+                removeEntriesFromTempSet(flushingKey, List.of(row));
+            } catch (DataIntegrityViolationException rowDive) {
+                // Permanently invalid row (e.g. deleted user/course/lesson FK): drop to prevent infinite retry loop
+                discarded++;
+                removeEntriesFromTempSet(flushingKey, List.of(row));
+                log.warn("Discarded poison-pill progress row {}: {}", row.entryKey(), rowDive.getMessage());
+            } catch (DataAccessResourceFailureException darfe) {
+                log.error("Database unavailable during row isolation at {}: {}", row.entryKey(), darfe.getMessage());
+                addEntriesToFailed(batch.subList(i, batch.size()), failedEntries);
+                return new IsolationOutcome(rowFlushed, discarded, true);
+            } catch (Exception rowEx) {
+                log.warn("Transient failure isolating progress row {}, deferring retry: {}", row.entryKey(), rowEx.getMessage());
+                failedEntries.add(row.entryKey());
+            }
+        }
+        return new IsolationOutcome(rowFlushed, discarded, false);
+    }
+
+    private void addEntriesToFailed(List<ProgressRow> rows, Set<String> failedEntries) {
+        for (ProgressRow row : rows) {
+            failedEntries.add(row.entryKey());
+        }
+    }
+
+    private void removeEntriesFromTempSet(String flushingKey, List<ProgressRow> rows) {
+        if (rows.isEmpty()) return;
+        try {
+            Object[] members = rows.stream().map(ProgressRow::entryKey).toArray();
+            redisTemplate.opsForSet().remove(flushingKey, members);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private record IsolationOutcome(int flushed, int discarded, boolean dbUnavailable) {}
 
     private void executeNativeBatchUpsert(List<ProgressRow> batch) {
         jdbcTemplate.batchUpdate(NATIVE_BATCH_UPSERT_SQL, new BatchPreparedStatementSetter() {
@@ -234,7 +333,11 @@ public class ProgressHeartbeatService {
             String activeHeading,
             int staySeconds,
             boolean completed
-    ) {}
+    ) {
+        String entryKey() {
+            return userId + ":" + lessonId;
+        }
+    }
 
     public Map<String, Object> getCoalescingStats() {
         long totalHeartbeats = 0;

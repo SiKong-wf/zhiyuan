@@ -20,17 +20,20 @@ def build_system_prompt(learner: LearnerContext, chunks: List[Dict[str, Any]], i
         else "未定位到具体阅读小节"
     )
 
-    # Deduplicate expanded parent contexts so we never repeat the same parent section twice
-    seen_parent_ids = set()
+    # Deduplicate overlapping Sentence Windows within the same lesson so we don't feed duplicate passages
+    covered_windows: Dict[int, List[tuple[int, int]]] = {}
     context_blocks = []
     for idx, ch in enumerate(chunks, start=1):
-        pid = ch.get("parent_id")
+        lid = int(ch["lesson_id"])
+        wrange = ch.get("window_range")
         body = ch.get("llm_content") or ch["content"]
-        if pid is not None:
-            if pid in seen_parent_ids:
+        if wrange is not None:
+            lo, hi = wrange
+            prev_ranges = covered_windows.setdefault(lid, [])
+            if any(lo >= plo and hi <= phi for plo, phi in prev_ranges):
                 body = ch["content"]
             else:
-                seen_parent_ids.add(pid)
+                prev_ranges.append((lo, hi))
         tag = "【个人错题/私有笔记】" if ch.get("owner_user_id") else "【课程讲义】"
         context_blocks.append(
             f"[{idx}] {tag} 来源：《{ch['course_title']}》 / {ch['lesson_title']} / {ch['section_title']}\n{body}"

@@ -9,4 +9,3 @@ pydantic-settings>=2.5.0
 numpy>=1.26.0
 jieba>=0.42.1
 fastembed>=0.3.6
-pypdf>=5.1.0

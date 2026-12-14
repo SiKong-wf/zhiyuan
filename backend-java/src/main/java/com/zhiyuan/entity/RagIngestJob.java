@@ -31,14 +31,8 @@ public class RagIngestJob {
     @Column(name = "file_name", nullable = false, length = 256)
     private String fileName = "";
 
-    @Column(name = "source_format", nullable = false, length = 24)
-    private String sourceFormat = "MARKDOWN";
-
     @Column(nullable = false, length = 24)
     private String status = "PENDING";
-
-    @Column(name = "parent_count", nullable = false)
-    private Integer parentCount = 0;
 
     @Column(name = "child_count", nullable = false)
     private Integer childCount = 0;
@@ -71,12 +65,8 @@ public class RagIngestJob {
     public void setProcessedLessons(Integer processedLessons) { this.processedLessons = processedLessons; }
     public String getFileName() { return fileName; }
     public void setFileName(String fileName) { this.fileName = fileName; }
-    public String getSourceFormat() { return sourceFormat; }
-    public void setSourceFormat(String sourceFormat) { this.sourceFormat = sourceFormat; }
     public String getStatus() { return status; }
     public void setStatus(String status) { this.status = status; }
-    public Integer getParentCount() { return parentCount; }
-    public void setParentCount(Integer parentCount) { this.parentCount = parentCount; }
     public Integer getChildCount() { return childCount; }
     public void setChildCount(Integer childCount) { this.childCount = childCount; }
     public Integer getElapsedMs() { return elapsedMs; }

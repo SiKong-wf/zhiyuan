@@ -190,10 +190,17 @@ const handleCreateCourse = async () => {
   }
 };
 
+const isMarkdownFile = (fileName: string) => /\.(md|markdown)$/i.test(fileName.trim());
+
 const handleBookImportUpload = async (e: Event) => {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file || !selectedBookCourseId.value) return;
+  if (!isMarkdownFile(file.name)) {
+    showToast('仅支持上传 Markdown (.md / .markdown) 文档');
+    input.value = '';
+    return;
+  }
   importingBook.value = true;
   try {
     const res = await api.importCourseBook(
@@ -244,7 +251,7 @@ const handleSave = async () => {
     });
     showToast(
       res.mqPublished
-        ? `已保存并创建入库任务 #${res.jobId}，RabbitMQ 正在异步重建父子切片`
+        ? `已保存并创建入库任务 #${res.jobId}，RabbitMQ 正在异步重建切片`
         : '讲义已保存（MQ 未连接，可点击右侧手动重建）'
     );
     setTimeout(() => loadAll(), 1400);
@@ -259,10 +266,15 @@ const handleFileUpload = async (e: Event) => {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file || !selectedId.value) return;
+  if (!isMarkdownFile(file.name)) {
+    showToast('仅支持上传 Markdown (.md / .markdown) 文档');
+    input.value = '';
+    return;
+  }
   uploading.value = true;
   try {
     const res = await api.uploadLessonFile(selectedId.value, file);
-    showToast(`已上传 ${res.fileName}（${res.sourceFormat}），异步解析任务 #${res.jobId} 已入队`);
+    showToast(`已上传 ${res.fileName}，异步切片任务 #${res.jobId} 已入队`);
     setTimeout(async () => {
       await loadAll();
       if (selectedId.value) await selectLesson(selectedId.value);
@@ -281,7 +293,7 @@ const handleForceSync = async () => {
   try {
     const res = await api.syncLessonNow(selectedId.value);
     showToast(
-      `父子切片重建完成：${res.parents ?? 0} 父块 / ${res.chunks ?? 0} 子切片（${res.elapsedMs}ms）`
+      `切片重建完成：${res.chunks ?? 0} 个知识切片（${res.elapsedMs}ms）`
     );
     await loadAll();
   } catch (err: any) {
@@ -296,7 +308,7 @@ const handleSyncAll = async () => {
   try {
     const res = await api.syncAllNow(true);
     showToast(
-      `全量父子切片同步完成：${res.syncedParents} 父块 / ${res.syncedChunks} 子切片 / ${res.syncedNotes} 私有笔记`
+      `全量切片同步完成：${res.syncedChunks} 知识切片 / ${res.syncedNotes} 私有笔记`
     );
     await loadAll();
   } catch (err: any) {
@@ -364,7 +376,7 @@ const modeLabel = (mode: string) => {
           知源知识库工程台
         </h1>
         <p class="text-xs text-ink-3 leading-relaxed max-w-2xl">
-          父子切片增量入库、PDF/MD 多格式解析状态机、三策略 RAG 量化对比评测与高并发心跳合并写压测。
+          动态窗口增量入库、Markdown 拆章解析状态机、三策略 RAG 量化对比评测与高并发心跳合并写压测。
         </p>
       </div>
 
@@ -443,12 +455,10 @@ const modeLabel = (mode: string) => {
     >
       <div class="p-5 space-y-2">
         <div class="flex items-center justify-between text-[11px] text-ink-3">
-          <span>父块 / 子切片 / 私有笔记</span>
+          <span>课程切片 / 私有笔记</span>
           <Layers class="w-3.5 h-3.5 text-vermilion" aria-hidden="true" />
         </div>
         <div class="font-serif text-2xl font-bold text-ink tabular-nums tracking-tight">
-          {{ stats?.totalParents ?? 0 }}
-          <span class="text-ink-3/60 font-normal">/</span>
           {{ stats?.totalChunks ?? 0 }}
           <span class="text-ink-3/60 font-normal">/</span>
           {{ stats?.privateNoteChunks ?? 0 }}
@@ -511,10 +521,10 @@ const modeLabel = (mode: string) => {
         <div class="space-y-1">
           <div class="text-xs font-semibold text-ink flex items-center gap-2">
             <BookOpen class="w-4 h-4 text-vermilion" aria-hidden="true" />
-            整书上传与自动拆章拆节（PDF TOC / Markdown #·## / 固定页兜底 → MQ 扇出入库）
+            整书上传与自动拆章拆节（Markdown #·## 自动解析 → MQ 扇出入库）
           </div>
           <p class="text-[11px] text-ink-3">
-            上传整本 PDF/MD 后自动拆为多章多小节写入 <code class="font-mono">lessons</code>，再为每节扇出独立向量化子任务。
+            上传整本 Markdown 文档后自动拆为多章多小节写入 <code class="font-mono">lessons</code>，再为每节扇出独立向量化子任务。
           </p>
         </div>
 
@@ -559,7 +569,7 @@ const modeLabel = (mode: string) => {
           <input
             ref="bookFileInputRef"
             type="file"
-            accept=".pdf,.md,.txt"
+            accept=".md,.markdown"
             class="hidden"
             @change="handleBookImportUpload"
           />
@@ -571,7 +581,7 @@ const modeLabel = (mode: string) => {
           >
             <Loader2 v-if="importingBook" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
             <Upload v-else class="w-3.5 h-3.5" aria-hidden="true" />
-            {{ importingBook ? '正在上传整书…' : '上传整书 PDF / MD' }}
+            {{ importingBook ? '正在上传整书…' : '上传整书 Markdown' }}
           </button>
         </div>
       </section>
@@ -668,7 +678,7 @@ const modeLabel = (mode: string) => {
               <input
                 ref="fileInputRef"
                 type="file"
-                accept=".md,.txt,.pdf"
+                accept=".md,.markdown"
                 class="hidden"
                 @change="handleFileUpload"
               />
@@ -680,7 +690,7 @@ const modeLabel = (mode: string) => {
               >
                 <Loader2 v-if="uploading" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
                 <FileUp v-else class="w-3.5 h-3.5" aria-hidden="true" />
-                上传 PDF/MD
+                上传 Markdown
               </button>
               <button
                 type="button"
@@ -733,7 +743,7 @@ const modeLabel = (mode: string) => {
         <div class="px-5 py-3.5 border-b border-line flex items-center justify-between gap-3">
           <div class="text-xs font-semibold text-ink flex items-center gap-2">
             <Upload class="w-4 h-4 text-vermilion" aria-hidden="true" />
-            异步文档解析与父子切片任务流水线（RabbitMQ + DLX 状态机）
+            异步文档解析与切片任务流水线（RabbitMQ + DLX 状态机）
           </div>
           <button
             type="button"
@@ -751,16 +761,15 @@ const modeLabel = (mode: string) => {
               <tr>
                 <th class="px-4 py-2.5 font-medium">Job ID</th>
                 <th class="px-4 py-2.5 font-medium">小节 / 文件名</th>
-                <th class="px-4 py-2.5 font-medium">格式</th>
                 <th class="px-4 py-2.5 font-medium">状态机</th>
-                <th class="px-4 py-2.5 font-medium">父块 / 子切片</th>
+                <th class="px-4 py-2.5 font-medium">切片数</th>
                 <th class="px-4 py-2.5 font-medium">耗时</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-line">
               <tr v-if="ingestJobs.length === 0">
-                <td colspan="6" class="px-4 py-8 text-center text-ink-3">
-                  暂无异步入库任务记录。点击上方「保存并同步」或「上传 PDF/MD」即可触发完整 MQ 状态机流水线。
+                <td colspan="5" class="px-4 py-8 text-center text-ink-3">
+                  暂无异步入库任务记录。点击上方「保存并同步」或「上传 Markdown」即可触发完整 MQ 状态机流水线。
                 </td>
               </tr>
               <template v-for="j in ingestJobs" :key="j.id">
@@ -816,11 +825,6 @@ const modeLabel = (mode: string) => {
                     </div>
                   </td>
                   <td class="px-4 py-2.5">
-                    <span class="px-1.5 py-0.5 rounded-[3px] border border-line bg-paper text-[10px] font-mono text-ink-2">
-                      {{ j.sourceFormat }}
-                    </span>
-                  </td>
-                  <td class="px-4 py-2.5">
                     <div class="inline-flex items-center gap-1.5">
                       <span
                         :class="[
@@ -846,7 +850,7 @@ const modeLabel = (mode: string) => {
                     </div>
                   </td>
                   <td class="px-4 py-2.5 font-mono text-ink-2 tabular-nums">
-                    {{ j.parentCount }} / {{ j.childCount }}
+                    {{ j.childCount }}
                   </td>
                   <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">{{ j.elapsedMs }} ms</td>
                 </tr>
@@ -864,7 +868,6 @@ const modeLabel = (mode: string) => {
                       {{ child.errorMessage }}
                     </div>
                   </td>
-                  <td class="px-4 py-2 font-mono text-[10px] text-ink-3">SUB</td>
                   <td class="px-4 py-2">
                     <div class="inline-flex items-center gap-1.5">
                       <span
@@ -891,7 +894,7 @@ const modeLabel = (mode: string) => {
                     </div>
                   </td>
                   <td class="px-4 py-2 font-mono text-ink-3 tabular-nums">
-                    {{ child.parentCount }} / {{ child.childCount }}
+                    {{ child.childCount }}
                   </td>
                   <td class="px-4 py-2 font-mono text-ink-3 tabular-nums">{{ child.elapsedMs }} ms</td>
                 </tr>

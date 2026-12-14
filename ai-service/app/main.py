@@ -75,18 +75,18 @@ ESTIMATED_RESERVE_TOKENS = 500
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Auto cold-start / v2 Parent-Child upgrade if parent table is empty or unsynced notes exist
+    # Auto cold-start if chunk table is empty or unsynced notes exist
     try:
         with get_pg_conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM course_knowledge_parent")
-                parent_cnt = cur.fetchone()["cnt"]
+                cur.execute("SELECT COUNT(*) AS cnt FROM course_knowledge_chunk")
+                chunk_cnt = cur.fetchone()["cnt"]
                 cur.execute("SELECT COUNT(*) AS cnt FROM user_study_notes WHERE synced = FALSE")
                 unsynced_notes = cur.fetchone()["cnt"]
-        if parent_cnt == 0:
-            logger.info("Parent chunk table empty; running Parent-Child cold-start ingest...")
+        if chunk_cnt == 0:
+            logger.info("Chunk table empty; running cold-start ingest...")
             res = sync_all_lessons(force=True)
-            logger.info("Parent-Child ingest done: %s", {k: v for k, v in res.items() if k != "details"})
+            logger.info("Cold-start ingest done: %s", {k: v for k, v in res.items() if k != "details"})
         elif unsynced_notes > 0:
             logger.info("Found %d unsynced private notes; syncing...", unsynced_notes)
             with get_pg_conn() as conn:
@@ -487,7 +487,7 @@ async def tutor_chat_stream(
             "isFree": bool(ch["is_free"]),
             "sourceType": ch["source_type"],
             "isPrivateNote": ch.get("owner_user_id") is not None,
-            "parentExpanded": bool(ch.get("parent_expanded")),
+            "windowExpanded": bool(ch.get("window_expanded")),
             "snippet": ch["content"].split("\n", 1)[-1][:160].strip(),
             "boosted": float(ch["boost"]) > 1.2,
         }
@@ -647,12 +647,10 @@ def rag_stats():
                 """
                 SELECT c.id AS course_id, c.title AS course_title,
                        COUNT(DISTINCT l.id) AS lesson_count,
-                       COUNT(DISTINCT p.id) AS parent_count,
                        COUNT(DISTINCT k.id) AS chunk_count,
                        MAX(k.updated_at) AS last_synced_at
                 FROM courses c
                 LEFT JOIN lessons l ON l.course_id = c.id
-                LEFT JOIN course_knowledge_parent p ON p.course_id = c.id
                 LEFT JOIN course_knowledge_chunk k ON k.course_id = c.id
                 GROUP BY c.id, c.title
                 ORDER BY c.id
@@ -677,7 +675,6 @@ def rag_stats():
 
     return {
         "embedder": embedder.backend_name,
-        "totalParents": sum(int(r["parent_count"]) for r in by_course),
         "totalChunks": sum(int(r["chunk_count"]) for r in by_course),
         "privateNoteChunks": private_chunks,
         "courses": [
@@ -685,7 +682,6 @@ def rag_stats():
                 "courseId": int(r["course_id"]),
                 "courseTitle": r["course_title"],
                 "lessonCount": int(r["lesson_count"]),
-                "parentCount": int(r["parent_count"]),
                 "chunkCount": int(r["chunk_count"]),
                 "lastSyncedAt": r["last_synced_at"].isoformat() if r["last_synced_at"] else None,
             }

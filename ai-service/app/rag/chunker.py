@@ -1,7 +1,6 @@
 import hashlib
 import re
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import List
 import jieba
 
@@ -12,13 +11,6 @@ class DocChunk:
     chunk_index: int
     content: str
     tsv_text: str
-
-
-@dataclass
-class ParentSection:
-    section_title: str
-    parent_content: str
-    children: List[DocChunk] = field(default_factory=list)
 
 
 STOPWORDS = {
@@ -47,20 +39,6 @@ def tokenize_for_tsv(text: str) -> str:
 def compute_content_hash(title: str, is_free: bool, markdown_content: str) -> str:
     raw = f"{title}|{str(is_free).lower()}|{markdown_content}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def extract_pdf_to_markdown(file_path: str) -> str:
-    """Extract clean page-structured Markdown from a PDF file using pypdf."""
-    from pypdf import PdfReader
-
-    reader = PdfReader(str(Path(file_path)))
-    sections: List[str] = []
-    for idx, page in enumerate(reader.pages, start=1):
-        text = (page.extract_text() or "").strip()
-        if not text:
-            continue
-        sections.append(f"## 第 {idx} 页\n\n{text}")
-    return "\n\n".join(sections) if sections else "# PDF 文档内容为空"
 
 
 def _split_preserving_code_blocks(body: str, max_chars: int = 260, overlap: int = 40) -> List[str]:
@@ -114,16 +92,17 @@ def _split_preserving_code_blocks(body: str, max_chars: int = 260, overlap: int 
     return chunks
 
 
-def chunk_markdown_parent_child(
+def chunk_markdown(
     course_title: str,
     chapter_title: str,
     lesson_title: str,
     markdown_content: str,
-) -> List[ParentSection]:
+) -> List[DocChunk]:
     """
-    Parent-Child hierarchical chunking:
-    - Parent: Complete Markdown heading section (gives LLM unbroken full context).
-    - Child: Tight ~260-char sub-chunks with 40-char overlap (maximizes vector & keyword precision).
+    Markdown section-aware chunking for Sentence Window Retrieval:
+    - Splits along `#`/`##`/`###` headings while respecting fenced code blocks.
+    - Produces sequential ~260-char chunks with 40-char overlap and monotonic `chunk_index`
+      so retrieval can dynamically expand `[idx - W, idx + W]` around any matched chunk.
     """
     lines = markdown_content.splitlines()
     raw_sections: List[tuple[str, str]] = []
@@ -142,7 +121,7 @@ def chunk_markdown_parent_child(
                 body_text = "\n".join(buf).strip()
                 if body_text:
                     raw_sections.append((current_title, body_text))
-                current_title = m.group(2).strip()
+                current_title = m.group(2).strip()[:250]
                 buf = []
                 continue
         buf.append(line)
@@ -151,16 +130,14 @@ def chunk_markdown_parent_child(
     if tail_body:
         raw_sections.append((current_title, tail_body))
 
-    parents: List[ParentSection] = []
+    chunks: List[DocChunk] = []
     global_idx = 0
     for sec_title, body in raw_sections:
         header = f"【{course_title} > {chapter_title} > {lesson_title} > {sec_title}】"
-        parent_text = f"{header}\n{body}"[:2000]
         sub_chunks = _split_preserving_code_blocks(body, max_chars=260, overlap=40)
-        child_list: List[DocChunk] = []
         for sub in sub_chunks:
             enriched = f"{header}\n{sub}"
-            child_list.append(
+            chunks.append(
                 DocChunk(
                     section_title=sec_title,
                     chunk_index=global_idx,
@@ -169,11 +146,4 @@ def chunk_markdown_parent_child(
                 )
             )
             global_idx += 1
-        parents.append(
-            ParentSection(
-                section_title=sec_title,
-                parent_content=parent_text,
-                children=child_list,
-            )
-        )
-    return parents
+    return chunks

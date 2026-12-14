@@ -65,6 +65,7 @@ const emit = defineEmits<{
   (e: 'close'): void;
   (e: 'clear-selected-text'): void;
   (e: 'jump-to-citation', source: SourceCitation): void;
+  (e: 'jump-to-lesson', courseId: number, lessonId: number): void;
   (e: 'unlock-current-course'): void;
 }>();
 
@@ -119,10 +120,16 @@ const scrollToBottom = () => {
   nextTick(() => bottomRef.value?.scrollIntoView({ behavior: 'smooth' }));
 };
 
-const openConversation = async (convId: number) => {
-  activeConvId.value = convId;
+const openConversation = async (conv: ConversationSummary) => {
+  activeConvId.value = conv.id;
   showHistory.value = false;
-  const rows = await api.getConversationMessages(props.userId, convId);
+  if (
+    conv.lessonId != null &&
+    (conv.lessonId !== props.lessonId || (conv.courseId != null && conv.courseId !== props.courseId))
+  ) {
+    emit('jump-to-lesson', conv.courseId ?? props.courseId, conv.lessonId);
+  }
+  const rows = await api.getConversationMessages(props.userId, conv.id);
   messages.value = rows.map((r) => ({
     ...r,
     traceExpanded: false,
@@ -299,7 +306,7 @@ const onKeydown = (e: KeyboardEvent) => {
               知源 · AI 助教
             </h2>
             <p class="text-[10.5px] text-ink-3 mt-1 truncate">
-              多轮改写 · 双层权限隔离 · 父子切片
+              多轮改写 · 双层权限隔离 · 动态窗口扩展
             </p>
           </div>
         </div>
@@ -364,7 +371,7 @@ const onKeydown = (e: KeyboardEvent) => {
         >
           <button
             type="button"
-            @click="openConversation(c.id)"
+            @click="openConversation(c)"
             :class="[
               'flex-1 min-w-0 text-left px-2.5 py-1.5 text-xs truncate cursor-pointer',
               c.id === activeConvId ? 'text-ink font-medium' : 'text-ink-2',
@@ -420,7 +427,7 @@ const onKeydown = (e: KeyboardEvent) => {
           <p class="text-xs text-ink-3 leading-relaxed">
             支持<strong class="text-ink-2 font-medium">多轮指代改写</strong>、<strong
               class="text-ink-2 font-medium"
-              >父子切片完整上下文</strong
+              >动态邻居窗口上下文</strong
             >与<strong class="text-ink-2 font-medium">个人私有错题联动</strong>，每次回答均可展开「检索链路透视」。
           </p>
         </div>
@@ -517,7 +524,7 @@ const onKeydown = (e: KeyboardEvent) => {
               />
               <div v-else class="flex items-center gap-2 text-xs text-ink-3 py-0.5">
                 <Loader2 class="w-3.5 h-3.5 animate-spin text-vermilion" aria-hidden="true" />
-                正在双路检索并扩展父块上下文…
+                正在双路检索并扩展邻居窗口上下文…
               </div>
 
               <!-- 性能遥测与链路透视开关 -->
@@ -596,10 +603,10 @@ const onKeydown = (e: KeyboardEvent) => {
                     <span class="font-mono text-ink-3 mr-1">#{{ i + 1 }}</span>
                     <span class="font-medium text-ink">{{ c.sectionTitle }}</span>
                     <span
-                      v-if="c.parentExpanded"
+                      v-if="c.windowExpanded"
                       class="ml-1.5 px-1 py-px rounded-[3px] bg-celadon-soft text-celadon text-[9.5px]"
                     >
-                      父块扩展
+                      窗口 {{ c.windowRange ? `#${c.windowRange}` : '扩展' }}
                     </span>
                   </div>
                   <div class="font-mono text-[10px] text-ink-3 shrink-0 tabular-nums">

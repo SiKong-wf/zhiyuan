@@ -43,8 +43,6 @@ public class OutboxService {
     public String enqueueAndTryPublish(
             String exchange,
             String routingKey,
-            String aggregateType,
-            Long aggregateId,
             Map<String, Object> payload
     ) {
         String eventId = UUID.randomUUID().toString();
@@ -61,10 +59,10 @@ public class OutboxService {
         jdbcTemplate.update(
                 """
                 INSERT INTO outbox_events
-                    (event_id, exchange_name, routing_key, aggregate_type, aggregate_id, payload, status, retry_count, next_retry_at)
-                VALUES (?, ?, ?, ?, ?, CAST(? AS jsonb), 'PENDING', 0, NOW())
+                    (event_id, exchange_name, routing_key, payload, status, retry_count, next_retry_at)
+                VALUES (?, ?, ?, CAST(? AS jsonb), 'PENDING', 0, NOW())
                 """,
-                eventId, exchange, routingKey, aggregateType, aggregateId, payloadJson
+                eventId, exchange, routingKey, payloadJson
         );
 
         Runnable dispatch = () -> dispatchSingle(eventId, exchange, routingKey, enriched);

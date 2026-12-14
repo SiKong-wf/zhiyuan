@@ -39,6 +39,7 @@ class Settings(BaseSettings):
 
     # Retrieval & Refusal tuning
     rrf_k: int = 60
+    window_radius: int = 2
     current_lesson_boost: float = 1.40
     current_course_boost: float = 1.12
     private_note_boost: float = 1.25

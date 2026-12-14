@@ -57,8 +57,6 @@ public class StudyNoteService {
         outboxService.enqueueAndTryPublish(
                 ragExchange,
                 noteUpdatedRoutingKey,
-                "STUDY_NOTE",
-                saved.getId(),
                 Map.of(
                         "event", "user.note.updated",
                         "noteId", saved.getId(),
@@ -81,8 +79,6 @@ public class StudyNoteService {
         outboxService.enqueueAndTryPublish(
                 ragExchange,
                 noteDeletedRoutingKey,
-                "STUDY_NOTE",
-                noteId,
                 Map.of(
                         "event", "user.note.deleted",
                         "noteId", noteId,

@@ -8,9 +8,8 @@ from app.core.config import settings
 from app.core.db import get_pg_conn
 from app.rag.book_parser import parse_book_to_lessons
 from app.rag.chunker import (
-    chunk_markdown_parent_child,
+    chunk_markdown,
     compute_content_hash,
-    extract_pdf_to_markdown,
     tokenize_for_tsv,
 )
 from app.rag.embedder import embedder
@@ -21,7 +20,6 @@ logger = logging.getLogger(__name__)
 def _update_job(
     job_id: Optional[int],
     status: str,
-    parent_count: int = 0,
     child_count: int = 0,
     elapsed_ms: int = 0,
     error_message: str = "",
@@ -34,11 +32,11 @@ def _update_job(
                 cur.execute(
                     """
                     UPDATE rag_ingest_jobs
-                    SET status = %s, parent_count = %s, child_count = %s,
+                    SET status = %s, child_count = %s,
                         elapsed_ms = %s, error_message = %s, updated_at = NOW()
                     WHERE id = %s
                     """,
-                    (status, parent_count, child_count, elapsed_ms, error_message[:500], job_id),
+                    (status, child_count, elapsed_ms, error_message[:500], job_id),
                 )
                 conn.commit()
     except Exception as exc:
@@ -58,7 +56,6 @@ def _refresh_parent_book_job(parent_job_id: Optional[int]) -> None:
                         COUNT(*) AS total,
                         COUNT(*) FILTER (WHERE status IN ('SUCCEEDED', 'FAILED')) AS done_cnt,
                         COUNT(*) FILTER (WHERE status = 'FAILED') AS failed_cnt,
-                        COALESCE(SUM(parent_count), 0) AS total_parents,
                         COALESCE(SUM(child_count), 0) AS total_children,
                         COALESCE(SUM(elapsed_ms), 0) AS total_elapsed
                     FROM rag_ingest_jobs
@@ -87,7 +84,6 @@ def _refresh_parent_book_job(parent_job_id: Optional[int]) -> None:
                     SET status = %s,
                         total_lessons = %s,
                         processed_lessons = %s,
-                        parent_count = %s,
                         child_count = %s,
                         elapsed_ms = %s,
                         error_message = %s,
@@ -98,7 +94,6 @@ def _refresh_parent_book_job(parent_job_id: Optional[int]) -> None:
                         new_status,
                         total,
                         done_cnt,
-                        int(row["total_parents"]),
                         int(row["total_children"]),
                         int(row["total_elapsed"]),
                         err_msg,
@@ -146,11 +141,9 @@ def sync_lesson(
     lesson_id: int,
     force: bool = False,
     job_id: Optional[int] = None,
-    file_path: Optional[str] = None,
-    source_format: Optional[str] = None,
     parent_job_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Idempotently parse, Parent-Child chunk, embed, and atomically replace chunks for one lesson."""
+    """Idempotently Parent-Child chunk, embed, and atomically replace chunks for one Markdown lesson."""
     t0 = time.perf_counter()
     try:
         _update_job(job_id, "PARSING")
@@ -171,21 +164,12 @@ def sync_lesson(
                 lesson = cur.fetchone()
                 if not lesson:
                     cur.execute("DELETE FROM course_knowledge_chunk WHERE lesson_id = %s", (lesson_id,))
-                    cur.execute("DELETE FROM course_knowledge_parent WHERE lesson_id = %s", (lesson_id,))
                     conn.commit()
-                    _update_job(job_id, "SUCCEEDED", 0, 0, int((time.perf_counter() - t0) * 1000))
+                    _update_job(job_id, "SUCCEEDED", 0, int((time.perf_counter() - t0) * 1000))
                     _refresh_parent_book_job(parent_job_id)
-                    return {"lessonId": lesson_id, "status": "deleted", "parents": 0, "chunks": 0}
+                    return {"lessonId": lesson_id, "status": "deleted", "chunks": 0}
 
                 markdown_content = lesson["markdown_content"]
-                if file_path and source_format == "PDF":
-                    markdown_content = extract_pdf_to_markdown(file_path)
-                    cur.execute(
-                        "UPDATE lessons SET markdown_content = %s, updated_at = NOW() WHERE id = %s",
-                        (markdown_content, lesson_id),
-                    )
-                    conn.commit()
-
                 content_hash = compute_content_hash(
                     lesson["title"],
                     bool(lesson["effective_is_free"]),
@@ -195,7 +179,7 @@ def sync_lesson(
                 if not force:
                     cur.execute(
                         """
-                        SELECT content_hash, parent_id
+                        SELECT content_hash
                         FROM course_knowledge_chunk
                         WHERE lesson_id = %s
                         LIMIT 1
@@ -203,9 +187,9 @@ def sync_lesson(
                         (lesson_id,),
                     )
                     existing = cur.fetchone()
-                    if existing and existing["content_hash"] == content_hash and existing["parent_id"] is not None:
+                    if existing and existing["content_hash"] == content_hash:
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-                        _update_job(job_id, "SUCCEEDED", 0, 0, elapsed_ms)
+                        _update_job(job_id, "SUCCEEDED", 0, elapsed_ms)
                         _refresh_parent_book_job(parent_job_id)
                         return {
                             "lessonId": lesson_id,
@@ -214,102 +198,70 @@ def sync_lesson(
                             "elapsedMs": elapsed_ms,
                         }
 
-                parents = chunk_markdown_parent_child(
+                chunks = chunk_markdown(
                     course_title=lesson["course_title"],
                     chapter_title=lesson["chapter_title"],
                     lesson_title=lesson["title"],
                     markdown_content=markdown_content,
                 )
 
-                _update_job(job_id, "EMBEDDING", len(parents), sum(len(p.children) for p in parents))
+                _update_job(job_id, "EMBEDDING", len(chunks))
 
-                all_child_texts = [c.content for p in parents for c in p.children]
-                all_vectors = embedder.embed_texts(all_child_texts) if all_child_texts else []
+                all_texts = [c.content for c in chunks]
+                all_vectors = embedder.embed_texts(all_texts) if all_texts else []
 
                 # Atomic replace within one transaction (only course chunks, preserve private user notes!)
                 cur.execute(
                     "DELETE FROM course_knowledge_chunk WHERE lesson_id = %s",
                     (lesson_id,),
                 )
-                cur.execute("DELETE FROM course_knowledge_parent WHERE lesson_id = %s", (lesson_id,))
 
-                vec_cursor = 0
-                total_children = 0
-                for p in parents:
+                for chunk, vec in zip(chunks, all_vectors):
                     cur.execute(
                         """
-                        INSERT INTO course_knowledge_parent
+                        INSERT INTO course_knowledge_chunk
                             (course_id, chapter_id, lesson_id, is_free, section_title,
-                             content, content_hash, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, NOW())
-                        RETURNING id
+                             chunk_index, content, content_hash, embedding, tsv, updated_at)
+                        VALUES
+                            (%s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s), NOW())
                         """,
                         (
                             lesson["course_id"],
                             lesson["chapter_id"],
                             lesson["id"],
                             bool(lesson["effective_is_free"]),
-                            p.section_title,
-                            p.parent_content,
+                            chunk.section_title,
+                            chunk.chunk_index,
+                            chunk.content,
                             content_hash,
+                            vec,
+                            chunk.tsv_text,
                         ),
                     )
-                    parent_id = cur.fetchone()["id"]
-
-                    for chunk in p.children:
-                        vec = all_vectors[vec_cursor]
-                        vec_cursor += 1
-                        cur.execute(
-                            """
-                            INSERT INTO course_knowledge_chunk
-                                (course_id, chapter_id, lesson_id, is_free, section_title,
-                                 chunk_index, content, content_hash, embedding, tsv,
-                                 parent_id, updated_at)
-                            VALUES
-                                (%s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s),
-                                 %s, NOW())
-                            """,
-                            (
-                                lesson["course_id"],
-                                lesson["chapter_id"],
-                                lesson["id"],
-                                bool(lesson["effective_is_free"]),
-                                chunk.section_title,
-                                chunk.chunk_index,
-                                chunk.content,
-                                content_hash,
-                                vec,
-                                chunk.tsv_text,
-                                parent_id,
-                            ),
-                        )
-                        total_children += 1
 
                 cur.execute("UPDATE lessons SET content_hash = %s WHERE id = %s", (content_hash, lesson_id))
                 conn.commit()
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        _update_job(job_id, "SUCCEEDED", len(parents), total_children, elapsed_ms)
+        _update_job(job_id, "SUCCEEDED", len(chunks), elapsed_ms)
         _refresh_parent_book_job(parent_job_id)
         logger.info(
-            "Synced lesson_id=%s parents=%s children=%s elapsed=%dms",
+            "Synced lesson_id=%s chunks=%s elapsed=%dms",
             lesson_id,
-            len(parents),
-            total_children,
+            len(chunks),
             elapsed_ms,
         )
         return {
             "lessonId": lesson_id,
             "status": "synced",
-            "parents": len(parents),
-            "chunks": total_children,
+            "chunks": len(chunks),
             "contentHash": content_hash,
             "embedder": embedder.backend_name,
             "elapsedMs": elapsed_ms,
         }
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        _update_job(job_id, "FAILED", 0, 0, elapsed_ms, str(exc))
+        _update_job(job_id, "FAILED", 0, elapsed_ms, str(exc))
         _refresh_parent_book_job(parent_job_id)
         raise
 
@@ -318,20 +270,19 @@ def import_book(
     course_id: int,
     job_id: int,
     file_path: str,
-    source_format: str = "PDF",
     import_mode: str = "APPEND",
     free_first_lesson: bool = True,
 ) -> Dict[str, Any]:
     """
-    Whole-book import pipeline:
-      1. Parse book into chapters & lessons (3-level parser: TOC -> Regex/MD -> Fixed-page).
+    Whole-book Markdown import pipeline:
+      1. Parse Markdown book into chapters & lessons (Headings -> Regex -> Fixed-length).
       2. Persist lessons atomically in PostgreSQL (REPLACE or APPEND).
       3. Create LESSON_SYNC child jobs & fan out `course.doc.updated` messages to RabbitMQ.
     """
     t0 = time.perf_counter()
     try:
         _update_job(job_id, "PARSING")
-        parsed_lessons = parse_book_to_lessons(file_path, source_format)
+        parsed_lessons = parse_book_to_lessons(file_path)
         if not parsed_lessons:
             raise ValueError("未从上传文档中解析出任何有效章节或小节内容")
 
@@ -342,12 +293,11 @@ def import_book(
         with get_pg_conn() as conn:
             with conn.cursor() as cur:
                 if mode == "REPLACE":
-                    # Preserve user private notes; clean old course chunks, parents, and lessons
+                    # Preserve user private notes; clean old course chunks and lessons
                     cur.execute(
                         "DELETE FROM course_knowledge_chunk WHERE course_id = %s",
                         (course_id,),
                     )
-                    cur.execute("DELETE FROM course_knowledge_parent WHERE course_id = %s", (course_id,))
                     cur.execute("DELETE FROM lessons WHERE course_id = %s", (course_id,))
                     chapter_offset = 0
                 else:
@@ -397,8 +347,8 @@ def import_book(
                         """
                         INSERT INTO rag_ingest_jobs
                             (course_id, lesson_id, job_type, parent_job_id, file_name,
-                             source_format, status, created_at, updated_at)
-                        VALUES (%s, %s, 'LESSON_SYNC', %s, %s, %s, 'PENDING', NOW(), NOW())
+                             status, created_at, updated_at)
+                        VALUES (%s, %s, 'LESSON_SYNC', %s, %s, 'PENDING', NOW(), NOW())
                         RETURNING id
                         """,
                         (
@@ -406,7 +356,6 @@ def import_book(
                             lesson_id,
                             job_id,
                             f"{item.chapter_title} / {item.title}"[:250],
-                            source_format,
                         ),
                     )
                     child_job_id = int(cur.fetchone()["id"])
@@ -469,7 +418,7 @@ def import_book(
         }
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        _update_job(job_id, "FAILED", 0, 0, elapsed_ms, str(exc))
+        _update_job(job_id, "FAILED", 0, elapsed_ms, str(exc))
         raise
 
 
@@ -549,7 +498,6 @@ def delete_lesson_chunks(lesson_id: int) -> Dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM course_knowledge_chunk WHERE lesson_id = %s", (lesson_id,))
             deleted = cur.rowcount
-            cur.execute("DELETE FROM course_knowledge_parent WHERE lesson_id = %s", (lesson_id,))
             conn.commit()
     return {"lessonId": lesson_id, "status": "deleted", "deletedChunks": deleted}
 
@@ -565,12 +513,10 @@ def sync_all_lessons(force: bool = False) -> Dict[str, Any]:
 
     results: List[Dict[str, Any]] = []
     total_chunks = 0
-    total_parents = 0
     for lid in lesson_ids:
         r = sync_lesson(lid, force=force)
         results.append(r)
         total_chunks += r.get("chunks", 0)
-        total_parents += r.get("parents", 0)
 
     synced_notes = 0
     for nid in note_ids:
@@ -579,7 +525,6 @@ def sync_all_lessons(force: bool = False) -> Dict[str, Any]:
 
     return {
         "totalLessons": len(lesson_ids),
-        "syncedParents": total_parents,
         "syncedChunks": total_chunks,
         "syncedNotes": synced_notes,
         "embedder": embedder.backend_name,

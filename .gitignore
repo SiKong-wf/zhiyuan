@@ -26,3 +26,7 @@ Thumbs.db
 
 # Exclude legacy v1.0 video-based PDF (keep locally, track clean v2.0 Markdown docs)
 docs/知源-课程RAG与学情联动助手-需求分析文档.pdf
+
+# Local build / conversion artifacts
+docs/_pdf_build/
+output/

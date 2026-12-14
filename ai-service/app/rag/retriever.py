@@ -115,20 +115,78 @@ def load_learner_context(
                     ctx.current_course_id = int(row["course_id"])
                     ctx.current_course_title = row["course_title"]
 
-            cur.execute(
-                """
-                SELECT l.title
-                FROM user_lesson_progress p
-                JOIN lessons l ON l.id = p.lesson_id
-                WHERE p.user_id = %s AND p.is_completed = TRUE
-                ORDER BY l.course_id, l.chapter_id, l.lesson_order
-                LIMIT 20
-                """,
-                (user_id,),
-            )
+            if ctx.current_course_id is not None:
+                cur.execute(
+                    """
+                    SELECT l.title
+                    FROM user_lesson_progress p
+                    JOIN lessons l ON l.id = p.lesson_id
+                    WHERE p.user_id = %s AND l.course_id = %s AND p.is_completed = TRUE
+                    ORDER BY l.chapter_id, l.lesson_order
+                    LIMIT 200
+                    """,
+                    (user_id, ctx.current_course_id),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT l.title
+                    FROM user_lesson_progress p
+                    JOIN lessons l ON l.id = p.lesson_id
+                    WHERE p.user_id = %s AND p.is_completed = TRUE
+                    ORDER BY p.last_read_at DESC
+                    LIMIT 20
+                    """,
+                    (user_id,),
+                )
             ctx.completed_lesson_titles = [row["title"] for row in cur.fetchall()]
 
     return ctx
+
+
+def _strip_chunk_header(content: str) -> tuple[str, str]:
+    """Split enriched chunk content into (breadcrumb_header, body)."""
+    if content.startswith("【") and "\n" in content:
+        header, body = content.split("\n", 1)
+        return header.strip(), body.strip()
+    return "", content.strip()
+
+
+def _dedup_overlap(prev_text: str, next_text: str, max_overlap: int = 60) -> str:
+    """Remove trailing-prefix overlap introduced during chunking when stitching adjacent chunks."""
+    if not prev_text or not next_text:
+        return next_text
+    limit = min(max_overlap, len(prev_text), len(next_text))
+    for k in range(limit, 7, -1):
+        if prev_text.endswith(next_text[:k]):
+            return next_text[k:].lstrip("\n")
+    return next_text
+
+
+def _assemble_window_text(neighbors: List[Dict[str, Any]]) -> str:
+    """Stitch sequential neighbor chunks into one clean, continuous Markdown passage."""
+    if not neighbors:
+        return ""
+    first_header, first_body = _strip_chunk_header(neighbors[0]["content"])
+    parts: List[str] = [first_body]
+    prev_sec = neighbors[0].get("section_title", "")
+    prev_body = first_body
+
+    for nb in neighbors[1:]:
+        _, body = _strip_chunk_header(nb["content"])
+        sec = nb.get("section_title", "")
+        cleaned = _dedup_overlap(prev_body, body)
+        if not cleaned:
+            continue
+        if sec and sec != prev_sec:
+            parts.append(f"### {sec}\n{cleaned}")
+        else:
+            parts.append(cleaned)
+        prev_sec = sec
+        prev_body = body
+
+    stitched = "\n\n".join(parts)
+    return f"{first_header}\n{stitched}" if first_header else stitched
 
 
 def hybrid_retrieve(
@@ -139,8 +197,8 @@ def hybrid_retrieve(
     mode: str = "hybrid_rrf_boost",  # vector_only | hybrid_rrf | hybrid_rrf_boost
 ) -> Dict[str, Any]:
     """
-    Dual-Layer SQL-level permission hard-filtered Parent-Child retrieval:
-    Layer 1 (Public/Course): owner_user_id IS NULL AND (course_id IN purchased OR is_free = TRUE)
+    Dual-Layer SQL-level permission hard-filtered Sentence Window retrieval:
+    Layer 1 (Public/Course): course_id IN purchased OR is_free = TRUE
     Layer 2 (Private Notes): owner_user_id = current_user_id
     """
     t0 = time.perf_counter()
@@ -166,7 +224,7 @@ def hybrid_retrieve(
             cur.execute(
                 """
                 SELECT k.id, k.course_id, k.chapter_id, k.lesson_id, k.is_free,
-                       k.section_title, k.content, k.parent_id,
+                       k.section_title, k.content, k.chunk_index,
                        NULL::BIGINT AS owner_user_id, 'COURSE' AS source_type,
                        c.title AS course_title, l.title AS lesson_title,
                        1 - (k.embedding <=> %s::vector) AS vec_sim
@@ -185,7 +243,7 @@ def hybrid_retrieve(
             cur.execute(
                 """
                 SELECT p.id, p.course_id, p.chapter_id, p.lesson_id, FALSE AS is_free,
-                       p.section_title, p.content, NULL::BIGINT AS parent_id,
+                       p.section_title, p.content, NULL::INT AS chunk_index,
                        p.owner_user_id, p.source_type,
                        c.title AS course_title, l.title AS lesson_title,
                        1 - (p.embedding <=> %s::vector) AS vec_sim
@@ -212,7 +270,7 @@ def hybrid_retrieve(
                 cur.execute(
                     """
                     SELECT k.id, k.course_id, k.chapter_id, k.lesson_id, k.is_free,
-                           k.section_title, k.content, k.parent_id,
+                           k.section_title, k.content, k.chunk_index,
                            NULL::BIGINT AS owner_user_id, 'COURSE' AS source_type,
                            c.title AS course_title, l.title AS lesson_title,
                            ts_rank_cd(k.tsv, to_tsquery('simple', %s)) AS kw_score
@@ -231,7 +289,7 @@ def hybrid_retrieve(
                 cur.execute(
                     """
                     SELECT p.id, p.course_id, p.chapter_id, p.lesson_id, FALSE AS is_free,
-                           p.section_title, p.content, NULL::BIGINT AS parent_id,
+                           p.section_title, p.content, NULL::INT AS chunk_index,
                            p.owner_user_id, p.source_type,
                            c.title AS course_title, l.title AS lesson_title,
                            ts_rank_cd(p.tsv, to_tsquery('simple', %s)) AS kw_score
@@ -298,25 +356,66 @@ def hybrid_retrieve(
 
             ranked = sorted(candidates.values(), key=lambda x: x["final_score"], reverse=True)[:top_k]
 
-            # Parent Expansion: load full section text for matched child chunks
-            parent_ids = list({int(c["parent_id"]) for c in ranked if c.get("parent_id") is not None})
-            parent_map: Dict[int, str] = {}
-            if parent_ids:
+            # Sentence Window Expansion: batch-fetch [idx - W, idx + W] neighbors around each matched chunk
+            radius = max(0, settings.window_radius)
+            lesson_bounds: Dict[int, tuple[int, int]] = {}
+            for item in ranked:
+                cidx = item.get("chunk_index")
+                if cidx is None:
+                    continue
+                lid = int(item["lesson_id"])
+                lo = max(0, int(cidx) - radius)
+                hi = int(cidx) + radius
+                if lid in lesson_bounds:
+                    prev_lo, prev_hi = lesson_bounds[lid]
+                    lesson_bounds[lid] = (min(prev_lo, lo), max(prev_hi, hi))
+                else:
+                    lesson_bounds[lid] = (lo, hi)
+
+            neighbor_map: Dict[tuple[int, int], Dict[str, Any]] = {}
+            if lesson_bounds and radius > 0:
+                conds = []
+                params: List[Any] = []
+                for lid, (lo, hi) in lesson_bounds.items():
+                    conds.append("(lesson_id = %s AND chunk_index BETWEEN %s AND %s)")
+                    params.extend([lid, lo, hi])
                 cur.execute(
-                    "SELECT id, content FROM course_knowledge_parent WHERE id = ANY(%s)",
-                    (parent_ids,),
+                    f"""
+                    SELECT lesson_id, chunk_index, section_title, content
+                    FROM course_knowledge_chunk
+                    WHERE {' OR '.join(conds)}
+                    ORDER BY lesson_id, chunk_index
+                    """,
+                    params,
                 )
-                for p in cur.fetchall():
-                    parent_map[int(p["id"])] = p["content"]
+                for nb in cur.fetchall():
+                    neighbor_map[(int(nb["lesson_id"]), int(nb["chunk_index"]))] = nb
 
             for item in ranked:
-                pid = item.get("parent_id")
-                if pid is not None and int(pid) in parent_map:
-                    item["llm_content"] = parent_map[int(pid)]
-                    item["parent_expanded"] = True
+                cidx = item.get("chunk_index")
+                if cidx is not None and radius > 0:
+                    lid = int(item["lesson_id"])
+                    lo = max(0, int(cidx) - radius)
+                    hi = int(cidx) + radius
+                    neighbors = [
+                        neighbor_map[(lid, i)]
+                        for i in range(lo, hi + 1)
+                        if (lid, i) in neighbor_map
+                    ]
+                    if len(neighbors) > 1:
+                        actual_lo = int(neighbors[0]["chunk_index"])
+                        actual_hi = int(neighbors[-1]["chunk_index"])
+                        item["llm_content"] = _assemble_window_text(neighbors)
+                        item["window_expanded"] = True
+                        item["window_range"] = (actual_lo, actual_hi)
+                    else:
+                        item["llm_content"] = item["content"]
+                        item["window_expanded"] = False
+                        item["window_range"] = (int(cidx), int(cidx))
                 else:
                     item["llm_content"] = item["content"]
-                    item["parent_expanded"] = False
+                    item["window_expanded"] = False
+                    item["window_range"] = None
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     max_vec_sim = max((c["vec_sim"] for c in ranked), default=0.0)
@@ -356,7 +455,8 @@ def hybrid_retrieve(
                 "rrfScore": round(c["rrf"], 5),
                 "boost": c["boost"],
                 "finalScore": round(c["final_score"], 5),
-                "parentExpanded": c["parent_expanded"],
+                "windowExpanded": c["window_expanded"],
+                "windowRange": f"{c['window_range'][0]}-{c['window_range'][1]}" if c.get("window_range") else None,
             }
             for c in ranked
         ],

@@ -58,10 +58,24 @@ const activeHeading = ref('');
 const selectedText = ref('');
 const selectionBubble = ref<{ text: string; x: number; y: number } | null>(null);
 
+const HEARTBEAT_INTERVAL_MS = 15000;
+
+interface ActiveReadingSession {
+  userId: number;
+  courseId: number;
+  lessonId: number;
+  lessonTitle: string;
+}
+
 const scrollContainerRef = ref<HTMLElement | null>(null);
 const articleRef = ref<HTMLElement | null>(null);
 let heartbeatTimer: number | null = null;
 let mediaQuery: MediaQueryList | null = null;
+let activeSession: ActiveReadingSession | null = null;
+let lastHeartbeatAt = 0;
+let lastSentPercent = -1;
+let lastSentHeading = '';
+let loadSeq = 0;
 
 const renderedHtml = computed(() => renderArticleMarkdown(lesson.value?.markdownContent || ''));
 
@@ -131,42 +145,117 @@ const highlightAnchor = (anchorId: string) => {
   }
 };
 
-const fireHeartbeat = (deltaSeconds: number) => {
-  if (!lesson.value || lesson.value.locked) return;
+const stopHeartbeatTimer = () => {
+  if (heartbeatTimer) {
+    window.clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  }
+};
+
+const sendSessionHeartbeat = (
+  session: ActiveReadingSession,
+  deltaSeconds: number,
+  keepalive = false
+) => {
+  const currentPercent = readPercent.value;
+  const currentHeading = activeHeading.value || session.lessonTitle;
+  lastHeartbeatAt = Date.now();
+  lastSentPercent = currentPercent;
+  lastSentHeading = currentHeading;
+
   api
-    .sendHeartbeat(props.userId, {
-      courseId: props.courseId,
-      lessonId: props.lessonId,
-      readPercent: readPercent.value,
-      activeHeading: activeHeading.value || lesson.value.title,
-      deltaSeconds,
-    })
+    .sendHeartbeat(
+      session.userId,
+      {
+        courseId: session.courseId,
+        lessonId: session.lessonId,
+        readPercent: currentPercent,
+        activeHeading: currentHeading,
+        deltaSeconds,
+      },
+      { keepalive }
+    )
     .catch(() => {});
 };
 
-const setupHeartbeat = () => {
-  if (heartbeatTimer) window.clearInterval(heartbeatTimer);
-  if (!lesson.value || lesson.value.locked) return;
-  fireHeartbeat(2);
-  heartbeatTimer = window.setInterval(() => fireHeartbeat(15), 15000);
+const flushPendingHeartbeat = (keepalive = false) => {
+  if (!activeSession) return;
+  const now = Date.now();
+  const elapsedSeconds =
+    lastHeartbeatAt > 0
+      ? Math.max(0, Math.min(15, Math.floor((now - lastHeartbeatAt) / 1000)))
+      : 0;
+  const currentPercent = readPercent.value;
+  const currentHeading = activeHeading.value || activeSession.lessonTitle;
+  const hasProgressChange =
+    currentPercent !== lastSentPercent || currentHeading !== lastSentHeading;
+
+  if (elapsedSeconds > 0 || hasProgressChange) {
+    sendSessionHeartbeat(activeSession, elapsedSeconds, keepalive);
+  }
+};
+
+const startHeartbeatInterval = () => {
+  stopHeartbeatTimer();
+  if (!activeSession || document.visibilityState === 'hidden') return;
+  heartbeatTimer = window.setInterval(() => {
+    if (!activeSession || document.visibilityState === 'hidden') return;
+    const elapsedSeconds =
+      lastHeartbeatAt > 0
+        ? Math.max(1, Math.min(15, Math.round((Date.now() - lastHeartbeatAt) / 1000)))
+        : 15;
+    sendSessionHeartbeat(activeSession, elapsedSeconds, false);
+  }, HEARTBEAT_INTERVAL_MS);
+};
+
+const setupHeartbeat = (session: ActiveReadingSession | null) => {
+  stopHeartbeatTimer();
+  activeSession = session;
+  lastHeartbeatAt = 0;
+  lastSentPercent = -1;
+  lastSentHeading = '';
+  if (!session) return;
+  sendSessionHeartbeat(session, 2, false);
+  startHeartbeatInterval();
 };
 
 const loadData = async () => {
+  const seq = ++loadSeq;
+  const reqUserId = props.userId;
+  const reqCourseId = props.courseId;
+  const reqLessonId = props.lessonId;
+
+  // Flush the previous lesson's final <15s progress & stay time before switching
+  flushPendingHeartbeat(false);
+  stopHeartbeatTimer();
+  activeSession = null;
+
   loadingData.value = true;
   selectionBubble.value = null;
   try {
     const [c, l] = await Promise.all([
-      api.getCourseDetail(props.userId, props.courseId),
-      api.getLessonDetail(props.userId, props.courseId, props.lessonId),
+      api.getCourseDetail(reqUserId, reqCourseId),
+      api.getLessonDetail(reqUserId, reqCourseId, reqLessonId),
     ]);
+    if (seq !== loadSeq) return;
     course.value = c;
     lesson.value = l;
     readPercent.value = l.readPercent || 0;
     activeHeading.value = l.title;
     emit('breadcrumb-change', { courseTitle: c.title, lessonTitle: l.title });
-    setupHeartbeat();
+    setupHeartbeat(
+      l.locked
+        ? null
+        : {
+            userId: reqUserId,
+            courseId: reqCourseId,
+            lessonId: reqLessonId,
+            lessonTitle: l.title,
+          }
+    );
 
     await nextTick();
+    if (seq !== loadSeq) return;
     if (props.pendingAnchor && !l.locked) {
       setTimeout(() => {
         if (props.pendingAnchor) highlightAnchor(props.pendingAnchor);
@@ -176,7 +265,7 @@ const loadData = async () => {
       scrollContainerRef.value?.scrollTo({ top: 0 });
     }
   } finally {
-    loadingData.value = false;
+    if (seq === loadSeq) loadingData.value = false;
   }
 };
 
@@ -203,16 +292,37 @@ const onGlobalKeydown = (e: KeyboardEvent) => {
   }
 };
 
+const onVisibilityChange = () => {
+  if (document.visibilityState === 'hidden') {
+    flushPendingHeartbeat(true);
+    stopHeartbeatTimer();
+  } else if (activeSession) {
+    lastHeartbeatAt = Date.now();
+    startHeartbeatInterval();
+  }
+};
+
+const onPageHide = () => {
+  flushPendingHeartbeat(true);
+  stopHeartbeatTimer();
+};
+
 onMounted(() => {
   mediaQuery = window.matchMedia('(min-width: 1024px)');
   mediaQuery.addEventListener('change', onMediaChange);
   document.addEventListener('keydown', onGlobalKeydown);
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pagehide', onPageHide);
 });
 
 onUnmounted(() => {
-  if (heartbeatTimer) window.clearInterval(heartbeatTimer);
+  flushPendingHeartbeat(true);
+  stopHeartbeatTimer();
+  activeSession = null;
   mediaQuery?.removeEventListener('change', onMediaChange);
   document.removeEventListener('keydown', onGlobalKeydown);
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  window.removeEventListener('pagehide', onPageHide);
 });
 
 const handleScroll = () => {
@@ -290,6 +400,18 @@ const handleJumpToCitation = (src: SourceCitation) => {
   } else {
     emit('select-lesson', src.courseId, src.lessonId, slugifyHeading(src.sectionTitle));
   }
+};
+
+const handleJumpToConversationLesson = (targetCourseId: number, targetLessonId: number) => {
+  if (targetCourseId === props.courseId && targetLessonId === props.lessonId) return;
+  if (
+    targetCourseId === props.courseId &&
+    course.value &&
+    !course.value.lessons.some((l) => l.id === targetLessonId)
+  ) {
+    return;
+  }
+  emit('select-lesson', targetCourseId, targetLessonId);
 };
 
 const handleUnlockCurrent = async () => {
@@ -710,6 +832,7 @@ const handleUnlockCurrent = async () => {
         @close="rightOpen = false"
         @clear-selected-text="selectedText = ''"
         @jump-to-citation="handleJumpToCitation"
+        @jump-to-lesson="handleJumpToConversationLesson"
         @unlock-current-course="handleUnlockCurrent"
       />
     </div>

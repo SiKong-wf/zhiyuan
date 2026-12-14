@@ -99,7 +99,6 @@ class RagMqConsumer:
                                 course_id=int(payload["courseId"]),
                                 job_id=int(payload["jobId"]),
                                 file_path=str(payload["filePath"]),
-                                source_format=str(payload.get("sourceFormat", "PDF")),
                                 import_mode=str(payload.get("importMode", "APPEND")),
                                 free_first_lesson=bool(payload.get("freeFirstLesson", True)),
                             )
@@ -108,8 +107,6 @@ class RagMqConsumer:
                                 lesson_id=int(payload["lessonId"]),
                                 force=bool(payload.get("force", False)),
                                 job_id=int(payload["jobId"]) if payload.get("jobId") else None,
-                                file_path=payload.get("filePath"),
-                                source_format=payload.get("sourceFormat"),
                                 parent_job_id=int(payload["parentJobId"]) if payload.get("parentJobId") else None,
                             )
                         elif event_name == "user.note.updated":

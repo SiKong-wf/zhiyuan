@@ -3,7 +3,7 @@ import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Tuple
+from typing import List, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ def _ensure_heading(title: str, body: str) -> str:
 
 def _parse_markdown_book(text: str, default_chapter: str = "第 1 章：导入文档") -> List[ParsedBookLesson]:
     """
-    Level 2 (Markdown):
+    Level 1 (Markdown headings):
     - `# `  -> Chapter boundary
     - `## ` -> Lesson boundary (preserves `###` inside lesson for Parent-Child chunking)
     """
@@ -136,7 +136,7 @@ def _parse_markdown_book(text: str, default_chapter: str = "第 1 章：导入�
 
 def _parse_regex_book(text: str) -> List[ParsedBookLesson]:
     """
-    Level 2 (Regex for TXT / no-TOC PDF):
+    Level 2 (Regex fallback for Markdown without `#` headings):
     Detect `第X章` / `Chapter N` as chapters and `第X节` / `1.1 ...` as lessons.
     """
     lines = text.splitlines()
@@ -198,165 +198,20 @@ def _parse_regex_book(text: str) -> List[ParsedBookLesson]:
     return result
 
 
-def _extract_pdf_toc_entries(reader: Any) -> List[Tuple[int, str, int]]:
-    """Extract flattened (level, title, 0-based page_index) entries from pypdf outline."""
-    entries: List[Tuple[int, str, int]] = []
-
-    def walk(items: Any, level: int) -> None:
-        for item in items:
-            if isinstance(item, list):
-                walk(item, level + 1)
-            else:
-                try:
-                    title = str(getattr(item, "title", "") or "").strip()
-                    page_idx = reader.get_destination_page_number(item)
-                    if title and page_idx is not None and page_idx >= 0:
-                        entries.append((level, title, int(page_idx)))
-                except Exception:
-                    continue
-
-    outline = getattr(reader, "outline", None)
-    if outline:
-        walk(outline, 1)
-    return entries
-
-
-def _parse_pdf_book(file_path: str, pages_per_lesson_fallback: int = 6) -> List[ParsedBookLesson]:
-    """
-    3-level PDF book parser:
-      Level 1: PDF TOC / Bookmarks (fitz if available, else pypdf outline)
-      Level 2: Regex chapter/lesson detection on extracted text
-      Level 3: Fixed-page chunking fallback (every N pages = 1 lesson)
-    """
-    from pypdf import PdfReader
-
-    reader = PdfReader(str(Path(file_path)))
-    page_texts: List[str] = [(page.extract_text() or "").strip() for page in reader.pages]
-    total_pages = len(page_texts)
-    if total_pages == 0:
-        return [
-            ParsedBookLesson(
-                chapter_id=1,
-                chapter_title="第 1 章：导入文档",
-                lesson_order=1,
-                title="1.1 空文档",
-                markdown_content="# 空文档\n\n未能从 PDF 中提取到文本内容。",
-                estimated_minutes=3,
-            )
-        ]
-
-    # Level 1: Try PyMuPDF TOC first, then pypdf outline
-    toc_entries: List[Tuple[int, str, int]] = []
-    try:
-        import fitz  # type: ignore
-
-        with fitz.open(str(Path(file_path))) as doc:
-            raw_toc = doc.get_toc() or []
-            for lvl, title, page_1based in raw_toc:
-                if title and page_1based >= 1:
-                    toc_entries.append((int(lvl), str(title).strip(), int(page_1based) - 1))
-    except Exception:
-        toc_entries = _extract_pdf_toc_entries(reader)
-
-    if len(toc_entries) >= 2:
-        # Build (chapter_title, lesson_title, start_page) sequence
-        flat_lessons: List[Tuple[int, str, int, str, int]] = []
-        current_ch_id = 0
-        current_ch_title = "第 1 章：导论"
-        lesson_order = 0
-
-        has_level2 = any(lvl >= 2 for lvl, _, _ in toc_entries)
-        for idx, (lvl, title, start_page) in enumerate(toc_entries):
-            if lvl == 1 and has_level2:
-                # Check if next entry is also level 1 (chapter with no sub-lessons)
-                next_is_sub = idx + 1 < len(toc_entries) and toc_entries[idx + 1][0] >= 2
-                current_ch_id += 1
-                current_ch_title = title[:128]
-                lesson_order = 0
-                if not next_is_sub:
-                    lesson_order = 1
-                    flat_lessons.append((current_ch_id, current_ch_title, lesson_order, title[:128], start_page))
-            else:
-                if current_ch_id == 0:
-                    current_ch_id = 1
-                lesson_order += 1
-                flat_lessons.append((current_ch_id, current_ch_title, lesson_order, title[:128], start_page))
-
-        if flat_lessons:
-            parsed: List[ParsedBookLesson] = []
-            for i, (ch_id, ch_title, l_order, l_title, start_p) in enumerate(flat_lessons):
-                end_p = flat_lessons[i + 1][4] if i + 1 < len(flat_lessons) else total_pages
-                if end_p <= start_p:
-                    end_p = min(start_p + 1, total_pages)
-                slice_pages = []
-                for p in range(max(0, start_p), min(end_p, total_pages)):
-                    if page_texts[p]:
-                        slice_pages.append(f"### 第 {p + 1} 页\n\n{page_texts[p]}")
-                body = "\n\n".join(slice_pages)
-                md = _ensure_heading(l_title, body)
-                parsed.append(
-                    ParsedBookLesson(
-                        chapter_id=ch_id,
-                        chapter_title=ch_title,
-                        lesson_order=l_order,
-                        title=l_title,
-                        markdown_content=md,
-                        estimated_minutes=_estimate_minutes(md),
-                    )
-                )
-            logger.info("PDF parsed via Level 1 (TOC): %d lessons", len(parsed))
-            return parsed
-
-    # Level 2: Regex chapter/lesson splitting on full extracted text
-    full_text = "\n\n".join(t for t in page_texts if t)
-    regex_lessons = _parse_regex_book(full_text)
-    if regex_lessons:
-        logger.info("PDF parsed via Level 2 (Regex): %d lessons", len(regex_lessons))
-        return regex_lessons
-
-    # Level 3: Fixed-page fallback
-    fallback: List[ParsedBookLesson] = []
-    step = max(1, pages_per_lesson_fallback)
-    for idx, start_p in enumerate(range(0, total_pages, step), start=1):
-        end_p = min(start_p + step, total_pages)
-        sections = [
-            f"### 第 {p + 1} 页\n\n{page_texts[p]}"
-            for p in range(start_p, end_p)
-            if page_texts[p]
-        ]
-        l_title = f"1.{idx} 第 {start_p + 1}-{end_p} 页"
-        md = _ensure_heading(l_title, "\n\n".join(sections))
-        fallback.append(
-            ParsedBookLesson(
-                chapter_id=1,
-                chapter_title="第 1 章：导入文档正文",
-                lesson_order=idx,
-                title=l_title,
-                markdown_content=md,
-                estimated_minutes=_estimate_minutes(md),
-            )
-        )
-    logger.info("PDF parsed via Level 3 (Fixed-page fallback): %d lessons", len(fallback))
-    return fallback
-
-
-def parse_book_to_lessons(file_path: str, source_format: str) -> List[ParsedBookLesson]:
-    """Unified 3-level book parser supporting PDF, MARKDOWN, and TEXT."""
-    fmt = (source_format or "MARKDOWN").upper()
-    if fmt == "PDF":
-        return _parse_pdf_book(file_path)
-
+def parse_book_to_lessons(file_path: str) -> List[ParsedBookLesson]:
+    """3-level Markdown book parser: Headings (#/##) -> Regex (第X章/1.1) -> Fixed-length fallback."""
     raw_text = Path(file_path).read_text(encoding="utf-8", errors="ignore")
-    if fmt == "MARKDOWN":
-        md_lessons = _parse_markdown_book(raw_text)
-        if md_lessons:
-            return md_lessons
+    md_lessons = _parse_markdown_book(raw_text)
+    if md_lessons:
+        logger.info("Markdown book parsed via Level 1 (Headings): %d lessons", len(md_lessons))
+        return md_lessons
 
     regex_lessons = _parse_regex_book(raw_text)
     if regex_lessons:
+        logger.info("Markdown book parsed via Level 2 (Regex): %d lessons", len(regex_lessons))
         return regex_lessons
 
-    # Level 3 fallback for plain text / unstructured markdown: split every ~3000 chars
+    # Level 3 fallback for unstructured markdown: split every ~3000 chars
     stripped = raw_text.strip()
     if not stripped:
         return [

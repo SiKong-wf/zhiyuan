@@ -73,7 +73,7 @@ export interface SourceCitation {
   isFree: boolean;
   sourceType?: string;
   isPrivateNote?: boolean;
-  parentExpanded?: boolean;
+  windowExpanded?: boolean;
   snippet: string;
   boosted: boolean;
 }
@@ -91,7 +91,8 @@ export interface RagTraceCandidate {
   rrfScore: number;
   boost: number;
   finalScore: number;
-  parentExpanded: boolean;
+  windowExpanded: boolean;
+  windowRange?: string | null;
 }
 
 export interface RagTrace {
@@ -181,9 +182,7 @@ export interface IngestJob {
   totalLessons?: number;
   processedLessons?: number;
   fileName: string;
-  sourceFormat: string;
   status: 'PENDING' | 'PARSING' | 'EMBEDDING' | 'SUCCEEDED' | 'FAILED' | 'PARTIAL_FAILED';
-  parentCount: number;
   childCount: number;
   elapsedMs: number;
   errorMessage: string;
@@ -225,14 +224,12 @@ export interface EvalReport {
 
 export interface RagStats {
   embedder: string;
-  totalParents?: number;
   totalChunks: number;
   privateNoteChunks?: number;
   courses: {
     courseId: number;
     courseTitle: string;
     lessonCount: number;
-    parentCount?: number;
     chunkCount: number;
     lastSyncedAt: string | null;
   }[];
@@ -292,11 +289,13 @@ export const api = {
       readPercent: number;
       activeHeading: string;
       deltaSeconds?: number;
-    }
+    },
+    options?: { keepalive?: boolean }
   ) =>
     req('/api/progress/heartbeat', userId, {
       method: 'POST',
       body: JSON.stringify(payload),
+      keepalive: options?.keepalive,
     }),
   markCompleted: (userId: number, courseId: number, lessonId: number, completed: boolean) =>
     req('/api/progress/complete', userId, {
