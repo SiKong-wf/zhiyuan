@@ -19,6 +19,7 @@ uploads/
 .workbuddy/
 .idea/
 .vscode/
+graphify-out/
 *.log
 .DS_Store
 Thumbs.db
