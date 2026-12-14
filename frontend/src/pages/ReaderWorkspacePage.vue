@@ -19,6 +19,7 @@ import {
 } from 'lucide-vue-next';
 import {
   api,
+  slugifyHeading,
   type CourseDetail,
   type LessonDetail,
   type SourceCitation,
@@ -285,9 +286,9 @@ const handleToggleComplete = async () => {
 const handleJumpToCitation = (src: SourceCitation) => {
   if (!isDesktop.value) rightOpen.value = false;
   if (src.courseId === props.courseId && src.lessonId === props.lessonId) {
-    highlightAnchor(src.anchorId);
+    highlightAnchor(slugifyHeading(src.sectionTitle));
   } else {
-    emit('select-lesson', src.courseId, src.lessonId, src.anchorId);
+    emit('select-lesson', src.courseId, src.lessonId, slugifyHeading(src.sectionTitle));
   }
 };
 

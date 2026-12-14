@@ -6,8 +6,8 @@ spring:
     name: zhiyuan-backend
   servlet:
     multipart:
-      max-file-size: 15MB
-      max-request-size: 15MB
+      max-file-size: 50MB
+      max-request-size: 50MB
   datasource:
     url: jdbc:postgresql://localhost:5433/zhiyuan_rag
     username: zhiyuan
@@ -45,3 +45,4 @@ zhiyuan:
     routing-key-deleted: course.doc.deleted
     routing-key-note-updated: user.note.updated
     routing-key-note-deleted: user.note.deleted
+    routing-key-book-import: course.book.import

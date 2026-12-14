@@ -10,7 +10,6 @@ export interface CourseSummary {
   id: number;
   title: string;
   subtitle: string;
-  coverTheme: string;
   isFree: boolean;
   priceCents: number;
   purchased: boolean;
@@ -71,7 +70,6 @@ export interface SourceCitation {
   lessonId: number;
   lessonTitle: string;
   sectionTitle: string;
-  anchorId: string;
   isFree: boolean;
   sourceType?: string;
   isPrivateNote?: boolean;
@@ -177,15 +175,27 @@ export interface QuotaSummary {
 export interface IngestJob {
   id: number;
   courseId: number;
-  lessonId: number;
+  lessonId: number | null;
+  jobType?: 'BOOK_IMPORT' | 'LESSON_SYNC';
+  parentJobId?: number | null;
+  totalLessons?: number;
+  processedLessons?: number;
   fileName: string;
   sourceFormat: string;
-  status: 'PENDING' | 'PARSING' | 'EMBEDDING' | 'SUCCEEDED' | 'FAILED';
+  status: 'PENDING' | 'PARSING' | 'EMBEDDING' | 'SUCCEEDED' | 'FAILED' | 'PARTIAL_FAILED';
   parentCount: number;
   childCount: number;
   elapsedMs: number;
   errorMessage: string;
   createdAt: string;
+  children?: IngestJob[];
+}
+
+export interface AdminCourseSummary {
+  id: number;
+  title: string;
+  isFree: boolean;
+  status: string;
 }
 
 export interface EvalStrategyMetric {
@@ -347,6 +357,17 @@ export const api = {
     }),
 
   // Admin & Upload & Eval Lab
+  listAdminCourses: () => req<AdminCourseSummary[]>('/api/admin/courses', 1001),
+  createAdminCourse: (payload: {
+    title: string;
+    subtitle?: string;
+    isFree: boolean;
+    priceCents: number;
+  }) =>
+    req<AdminCourseSummary>('/api/admin/courses', 1001, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   listAdminLessons: () => req<AdminLessonSummary[]>('/api/admin/lessons', 1001),
   getAdminLessonRaw: (lessonId: number) => req<any>(`/api/admin/lessons/${lessonId}`, 1001),
   updateAdminLesson: (
@@ -367,7 +388,26 @@ export const api = {
     if (!res.ok) throw new Error(await res.text());
     return res.json();
   },
+  importCourseBook: async (
+    courseId: number,
+    file: File,
+    importMode: 'APPEND' | 'REPLACE',
+    freeFirstLesson: boolean
+  ) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('importMode', importMode);
+    fd.append('freeFirstLesson', String(freeFirstLesson));
+    const res = await fetch(`/api/admin/courses/${courseId}/import-book`, {
+      method: 'POST',
+      body: fd,
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  },
   listIngestJobs: () => req<IngestJob[]>('/api/admin/ingest-jobs', 1001),
+  retryIngestJob: (jobId: number) =>
+    req<any>(`/api/admin/ingest-jobs/${jobId}/retry`, 1001, { method: 'POST' }),
   getRagStats: () => req<RagStats>('/internal/rag/stats', 1001),
   syncLessonNow: (lessonId: number) =>
     req<any>(`/internal/rag/sync/${lessonId}?force=true`, 1001, { method: 'POST' }),

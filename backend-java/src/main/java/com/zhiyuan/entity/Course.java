@@ -16,9 +16,6 @@ public class Course {
     @Column(nullable = false, length = 256)
     private String subtitle = "";
 
-    @Column(name = "cover_theme", nullable = false, length = 32)
-    private String coverTheme = "indigo";
-
     @Column(name = "is_free", nullable = false)
     private Boolean isFree = false;
 
@@ -28,11 +25,17 @@ public class Course {
     @Column(nullable = false, length = 16)
     private String status = "PUBLISHED";
 
+    @Column(name = "deleted_at")
+    private OffsetDateTime deletedAt;
+
     @Column(name = "created_at", nullable = false)
     private OffsetDateTime createdAt = OffsetDateTime.now();
 
     @Column(name = "updated_at", nullable = false)
     private OffsetDateTime updatedAt = OffsetDateTime.now();
+
+    public OffsetDateTime getDeletedAt() { return deletedAt; }
+    public void setDeletedAt(OffsetDateTime deletedAt) { this.deletedAt = deletedAt; }
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }
@@ -40,8 +43,6 @@ public class Course {
     public void setTitle(String title) { this.title = title; }
     public String getSubtitle() { return subtitle; }
     public void setSubtitle(String subtitle) { this.subtitle = subtitle; }
-    public String getCoverTheme() { return coverTheme; }
-    public void setCoverTheme(String coverTheme) { this.coverTheme = coverTheme; }
     public Boolean getIsFree() { return isFree; }
     public void setIsFree(Boolean isFree) { this.isFree = isFree; }
     public Integer getPriceCents() { return priceCents; }

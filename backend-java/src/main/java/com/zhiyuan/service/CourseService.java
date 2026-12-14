@@ -12,7 +12,6 @@ import com.zhiyuan.repository.UserCoursePurchaseRepository;
 import com.zhiyuan.repository.UserLessonProgressRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
@@ -26,6 +25,7 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.*;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.stream.Collectors;
 
 @Service
@@ -40,7 +40,7 @@ public class CourseService {
     private final UserLessonProgressRepository progressRepository;
     private final RagIngestJobRepository ingestJobRepository;
     private final StringRedisTemplate redisTemplate;
-    private final RabbitTemplate rabbitTemplate;
+    private final OutboxService outboxService;
 
     @Value("${zhiyuan.upload-dir:../uploads}")
     private String uploadDir;
@@ -51,6 +51,9 @@ public class CourseService {
     @Value("${zhiyuan.rabbit.routing-key-updated}")
     private String updatedRoutingKey;
 
+    @Value("${zhiyuan.rabbit.routing-key-book-import:course.book.import}")
+    private String bookImportRoutingKey;
+
     public CourseService(
             CourseRepository courseRepository,
             LessonRepository lessonRepository,
@@ -58,7 +61,7 @@ public class CourseService {
             UserLessonProgressRepository progressRepository,
             RagIngestJobRepository ingestJobRepository,
             StringRedisTemplate redisTemplate,
-            RabbitTemplate rabbitTemplate
+            OutboxService outboxService
     ) {
         this.courseRepository = courseRepository;
         this.lessonRepository = lessonRepository;
@@ -66,7 +69,7 @@ public class CourseService {
         this.progressRepository = progressRepository;
         this.ingestJobRepository = ingestJobRepository;
         this.redisTemplate = redisTemplate;
-        this.rabbitTemplate = rabbitTemplate;
+        this.outboxService = outboxService;
     }
 
     public Set<Long> getPurchasedCourseIds(Long userId) {
@@ -95,7 +98,8 @@ public class CourseService {
             } else {
                 redisTemplate.opsForSet().add(key, ids.stream().map(String::valueOf).toArray(String[]::new));
             }
-            redisTemplate.expire(key, Duration.ofMinutes(10));
+            // Add 0~120s random TTL jitter to prevent cache avalanche
+            redisTemplate.expire(key, Duration.ofSeconds(600 + ThreadLocalRandom.current().nextInt(120)));
         } catch (Exception e) {
             log.warn("Redis write failed for purchased courses userId={}: {}", userId, e.getMessage());
         }
@@ -123,7 +127,6 @@ public class CourseService {
             item.put("id", course.getId());
             item.put("title", course.getTitle());
             item.put("subtitle", course.getSubtitle());
-            item.put("coverTheme", course.getCoverTheme());
             item.put("isFree", course.getIsFree());
             item.put("priceCents", course.getPriceCents());
             item.put("purchased", isPurchased);
@@ -175,7 +178,6 @@ public class CourseService {
         resp.put("id", course.getId());
         resp.put("title", course.getTitle());
         resp.put("subtitle", course.getSubtitle());
-        resp.put("coverTheme", course.getCoverTheme());
         resp.put("isFree", course.getIsFree());
         resp.put("priceCents", course.getPriceCents());
         resp.put("purchased", courseOwned);
@@ -246,6 +248,7 @@ public class CourseService {
         } catch (Exception e) {
             log.warn("Failed to invalidate purchased cache for userId={}", userId);
         }
+        outboxService.recordAudit(userId, "PURCHASE_TOGGLED", "COURSE", courseId, Map.of("purchased", purchased));
         return Map.of(
                 "userId", userId,
                 "courseId", courseId,
@@ -281,8 +284,204 @@ public class CourseService {
                 .orElseThrow(() -> new IllegalArgumentException("Lesson not found: " + lessonId));
     }
 
-    public List<RagIngestJob> listRecentIngestJobs() {
-        return ingestJobRepository.findTop20ByOrderByCreatedAtDesc();
+    public List<Map<String, Object>> listAllCoursesForAdmin() {
+        List<Course> courses = courseRepository.findAll();
+        courses.sort(Comparator.comparing(Course::getId));
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Course c : courses) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", c.getId());
+            m.put("title", c.getTitle());
+            m.put("isFree", c.getIsFree());
+            m.put("status", c.getStatus());
+            result.add(m);
+        }
+        return result;
+    }
+
+    @Transactional
+    public Map<String, Object> createCourse(String title, String subtitle, Boolean isFree, Integer priceCents) {
+        if (title == null || title.isBlank()) {
+            throw new IllegalArgumentException("课程标题不能为空");
+        }
+        String trimmedTitle = title.trim();
+        if (trimmedTitle.length() > 128) {
+            trimmedTitle = trimmedTitle.substring(0, 128);
+        }
+        String trimmedSubtitle = subtitle != null ? subtitle.trim() : "";
+        if (trimmedSubtitle.length() > 256) {
+            trimmedSubtitle = trimmedSubtitle.substring(0, 256);
+        }
+        boolean free = Boolean.TRUE.equals(isFree);
+        int normalizedPrice = free ? 0 : Math.max(0, priceCents != null ? priceCents : 0);
+
+        Course course = new Course();
+        course.setTitle(trimmedTitle);
+        course.setSubtitle(trimmedSubtitle);
+        course.setIsFree(free);
+        course.setPriceCents(normalizedPrice);
+        course.setStatus("PUBLISHED");
+        OffsetDateTime now = OffsetDateTime.now();
+        course.setCreatedAt(now);
+        course.setUpdatedAt(now);
+        course = courseRepository.save(course);
+
+        outboxService.recordAudit(null, "COURSE_CREATED", "COURSE", course.getId(), Map.of(
+                "title", course.getTitle(),
+                "isFree", course.getIsFree(),
+                "priceCents", course.getPriceCents()
+        ));
+
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("id", course.getId());
+        resp.put("title", course.getTitle());
+        resp.put("subtitle", course.getSubtitle());
+        resp.put("isFree", course.getIsFree());
+        resp.put("priceCents", course.getPriceCents());
+        resp.put("status", course.getStatus());
+        return resp;
+    }
+
+    public List<Map<String, Object>> listRecentIngestJobsWithChildren() {
+        List<RagIngestJob> topJobs = ingestJobRepository.findTop20ByParentJobIdIsNullOrderByCreatedAtDesc();
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (RagIngestJob job : topJobs) {
+            Map<String, Object> item = toJobMap(job);
+            if ("BOOK_IMPORT".equals(job.getJobType())) {
+                List<Map<String, Object>> children = ingestJobRepository.findByParentJobIdOrderByIdAsc(job.getId())
+                        .stream()
+                        .map(this::toJobMap)
+                        .collect(Collectors.toList());
+                item.put("children", children);
+            } else {
+                item.put("children", Collections.emptyList());
+            }
+            result.add(item);
+        }
+        return result;
+    }
+
+    private Map<String, Object> toJobMap(RagIngestJob job) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", job.getId());
+        m.put("courseId", job.getCourseId());
+        m.put("lessonId", job.getLessonId());
+        m.put("jobType", job.getJobType());
+        m.put("parentJobId", job.getParentJobId());
+        m.put("totalLessons", job.getTotalLessons());
+        m.put("processedLessons", job.getProcessedLessons());
+        m.put("fileName", job.getFileName());
+        m.put("sourceFormat", job.getSourceFormat());
+        m.put("status", job.getStatus());
+        m.put("parentCount", job.getParentCount());
+        m.put("childCount", job.getChildCount());
+        m.put("elapsedMs", job.getElapsedMs());
+        m.put("errorMessage", job.getErrorMessage());
+        m.put("createdAt", job.getCreatedAt());
+        m.put("updatedAt", job.getUpdatedAt());
+        return m;
+    }
+
+    @Transactional
+    public Map<String, Object> importBookForCourse(
+            Long courseId,
+            MultipartFile file,
+            String importMode,
+            boolean freeFirstLesson
+    ) throws Exception {
+        courseRepository.findById(courseId)
+                .orElseThrow(() -> new IllegalArgumentException("Course not found: " + courseId));
+
+        String originalName = file.getOriginalFilename() != null ? file.getOriginalFilename() : "book.pdf";
+        String lower = originalName.toLowerCase(Locale.ROOT);
+        String format = lower.endsWith(".pdf") ? "PDF" : (lower.endsWith(".txt") ? "TEXT" : "MARKDOWN");
+        String normalizedMode = "REPLACE".equalsIgnoreCase(importMode) ? "REPLACE" : "APPEND";
+
+        Path dir = Path.of(uploadDir).toAbsolutePath().normalize();
+        Files.createDirectories(dir);
+        String safeFileName = "book-course-" + courseId + "-" + System.currentTimeMillis() + "-"
+                + originalName.replaceAll("[^a-zA-Z0-9._\\-\\u4e00-\\u9fff]", "_");
+        Path targetPath = dir.resolve(safeFileName);
+        file.transferTo(targetPath.toFile());
+
+        RagIngestJob parentJob = new RagIngestJob();
+        parentJob.setCourseId(courseId);
+        parentJob.setLessonId(null);
+        parentJob.setJobType("BOOK_IMPORT");
+        parentJob.setFileName(originalName);
+        parentJob.setSourceFormat(format);
+        parentJob.setStatus("PENDING");
+        parentJob.setTotalLessons(0);
+        parentJob.setProcessedLessons(0);
+        parentJob = ingestJobRepository.save(parentJob);
+
+        Map<String, Object> event = new LinkedHashMap<>();
+        event.put("event", "course.book.import");
+        event.put("courseId", courseId);
+        event.put("jobId", parentJob.getId());
+        event.put("filePath", targetPath.toString());
+        event.put("sourceFormat", format);
+        event.put("importMode", normalizedMode);
+        event.put("freeFirstLesson", freeFirstLesson);
+
+        String eventId = outboxService.enqueueAndTryPublish(
+                ragExchange, bookImportRoutingKey, "COURSE", courseId, event
+        );
+
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("jobId", parentJob.getId());
+        resp.put("courseId", courseId);
+        resp.put("fileName", originalName);
+        resp.put("sourceFormat", format);
+        resp.put("importMode", normalizedMode);
+        resp.put("freeFirstLesson", freeFirstLesson);
+        resp.put("status", parentJob.getStatus());
+        resp.put("mqPublished", true);
+        resp.put("outboxEventId", eventId);
+        return resp;
+    }
+
+    @Transactional
+    public Map<String, Object> retryIngestJob(Long jobId) {
+        RagIngestJob job = ingestJobRepository.findById(jobId)
+                .orElseThrow(() -> new IllegalArgumentException("Ingest job not found: " + jobId));
+        if (job.getLessonId() == null) {
+            throw new IllegalArgumentException("Only lesson-level sync jobs can be retried directly");
+        }
+        job.setStatus("PENDING");
+        job.setErrorMessage("");
+        job.setUpdatedAt(OffsetDateTime.now());
+        ingestJobRepository.save(job);
+
+        if (job.getParentJobId() != null) {
+            ingestJobRepository.findById(job.getParentJobId()).ifPresent(parent -> {
+                parent.setStatus("EMBEDDING");
+                parent.setUpdatedAt(OffsetDateTime.now());
+                ingestJobRepository.save(parent);
+            });
+        }
+
+        Map<String, Object> event = new LinkedHashMap<>();
+        event.put("event", "course.doc.updated");
+        event.put("lessonId", job.getLessonId());
+        event.put("courseId", job.getCourseId());
+        event.put("jobId", job.getId());
+        if (job.getParentJobId() != null) {
+            event.put("parentJobId", job.getParentJobId());
+        }
+        event.put("force", true);
+
+        String eventId = outboxService.enqueueAndTryPublish(
+                ragExchange, updatedRoutingKey, "LESSON", job.getLessonId(), event
+        );
+
+        return Map.of(
+                "jobId", job.getId(),
+                "lessonId", job.getLessonId(),
+                "status", job.getStatus(),
+                "mqPublished", true,
+                "outboxEventId", eventId
+        );
     }
 
     @Transactional
@@ -319,14 +518,15 @@ public class CourseService {
         event.put("contentHash", newHash);
         event.put("jobId", job.getId());
 
-        boolean mqPublished = false;
-        try {
-            rabbitTemplate.convertAndSend(ragExchange, updatedRoutingKey, event);
-            mqPublished = true;
-            log.info("Published course.doc.updated event lessonId={} jobId={}", lesson.getId(), job.getId());
-        } catch (Exception e) {
-            log.warn("RabbitMQ publish failed for lessonId={}: {}", lesson.getId(), e.getMessage());
-        }
+        String eventId = outboxService.enqueueAndTryPublish(
+                ragExchange, updatedRoutingKey, "LESSON", lesson.getId(), event
+        );
+        outboxService.recordAudit(null, "LESSON_UPDATED", "LESSON", lesson.getId(), Map.of(
+                "courseId", lesson.getCourseId(),
+                "jobId", job.getId(),
+                "changed", changed,
+                "outboxEventId", eventId
+        ));
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("lessonId", lesson.getId());
@@ -334,7 +534,8 @@ public class CourseService {
         resp.put("jobId", job.getId());
         resp.put("contentHash", newHash);
         resp.put("changed", changed);
-        resp.put("mqPublished", mqPublished);
+        resp.put("mqPublished", true);
+        resp.put("outboxEventId", eventId);
         resp.put("updatedAt", lesson.getUpdatedAt());
         return resp;
     }
@@ -378,13 +579,9 @@ public class CourseService {
         event.put("filePath", targetPath.toString());
         event.put("force", true);
 
-        boolean mqPublished = false;
-        try {
-            rabbitTemplate.convertAndSend(ragExchange, updatedRoutingKey, event);
-            mqPublished = true;
-        } catch (Exception e) {
-            log.warn("RabbitMQ publish failed for uploaded file jobId={}: {}", job.getId(), e.getMessage());
-        }
+        String eventId = outboxService.enqueueAndTryPublish(
+                ragExchange, updatedRoutingKey, "LESSON", lesson.getId(), event
+        );
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("jobId", job.getId());
@@ -392,7 +589,8 @@ public class CourseService {
         resp.put("fileName", originalName);
         resp.put("sourceFormat", format);
         resp.put("status", job.getStatus());
-        resp.put("mqPublished", mqPublished);
+        resp.put("mqPublished", true);
+        resp.put("outboxEventId", eventId);
         return resp;
     }
 

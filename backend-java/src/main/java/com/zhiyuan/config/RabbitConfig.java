@@ -34,6 +34,9 @@ public class RabbitConfig {
     @Value("${zhiyuan.rabbit.routing-key-note-deleted}")
     private String noteDeletedRoutingKey;
 
+    @Value("${zhiyuan.rabbit.routing-key-book-import:course.book.import}")
+    private String bookImportRoutingKey;
+
     @Bean
     public TopicExchange ragExchange() {
         return new TopicExchange(exchangeName, true, false);
@@ -80,6 +83,11 @@ public class RabbitConfig {
     @Bean
     public Binding noteDeletedBinding(Queue ragSyncQueue, TopicExchange ragExchange) {
         return BindingBuilder.bind(ragSyncQueue).to(ragExchange).with(noteDeletedRoutingKey);
+    }
+
+    @Bean
+    public Binding bookImportBinding(Queue ragSyncQueue, TopicExchange ragExchange) {
+        return BindingBuilder.bind(ragSyncQueue).to(ragExchange).with(bookImportRoutingKey);
     }
 
     @Bean

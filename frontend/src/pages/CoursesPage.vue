@@ -25,12 +25,9 @@ const emit = defineEmits<{
   (e: 'retry'): void;
 }>();
 
-/* 每门课只用一个顶部色条区分，不做整块渐变封面 */
-const THEME_RULE: Record<string, string> = {
-  indigo: 'border-t-vermilion',
-  amber: 'border-t-ochre',
-  emerald: 'border-t-celadon',
-};
+/* 每门课只用一个顶部色条区分，不做整块渐变封面；配色由前端按课程 id 轮换，不依赖后端字段 */
+const ACCENT_RULES: string[] = ['border-t-vermilion', 'border-t-ochre', 'border-t-celadon'];
+const accentOf = (courseId: number): string => ACCENT_RULES[Math.abs(courseId) % ACCENT_RULES.length];
 
 const resumeCourse = computed(() =>
   props.currentProgress?.courseId
@@ -260,7 +257,7 @@ const openCourseEntry = (course: CourseSummary) => {
           :key="course.id"
           :class="[
             'reveal group relative flex flex-col pt-6 border-t-2 transition-colors',
-            THEME_RULE[course.coverTheme] || THEME_RULE.indigo,
+            accentOf(course.id),
           ]"
           :style="{ animationDelay: `${120 + i * 60}ms` }"
         >

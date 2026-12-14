@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import {
   Database,
   RefreshCw,
@@ -18,9 +18,16 @@ import {
   FileUp,
   Search,
   ArrowRight,
+  BookOpen,
+  ChevronDown,
+  ChevronRight,
+  RotateCcw,
+  Plus,
+  X,
 } from 'lucide-vue-next';
 import {
   api,
+  type AdminCourseSummary,
   type AdminLessonSummary,
   type RagStats,
   type IngestJob,
@@ -31,11 +38,27 @@ import { renderArticleMarkdown } from '../utils/markdown';
 const activeTab = ref<'editor' | 'eval' | 'perf'>('editor');
 
 const stats = ref<RagStats | null>(null);
+const courses = ref<AdminCourseSummary[]>([]);
 const lessons = ref<AdminLessonSummary[]>([]);
 const ingestJobs = ref<IngestJob[]>([]);
 const evalReport = ref<EvalReport | null>(null);
 const progressStats = ref<any>(null);
 const benchmarkResult = ref<any>(null);
+
+const selectedBookCourseId = ref<number | null>(null);
+const bookImportMode = ref<'APPEND' | 'REPLACE'>('APPEND');
+const bookFreeFirstLesson = ref(true);
+const importingBook = ref(false);
+const bookFileInputRef = ref<HTMLInputElement | null>(null);
+const expandedJobIds = ref<Record<number, boolean>>({});
+let pollTimer: number | null = null;
+
+const showCreateCourseModal = ref(false);
+const creatingCourse = ref(false);
+const newCourseTitle = ref('');
+const newCourseSubtitle = ref('');
+const newCourseIsFree = ref(true);
+const newCoursePriceYuan = ref('0');
 
 const lessonQuery = ref('');
 const selectedId = ref<number | null>(null);
@@ -83,29 +106,132 @@ const selectLesson = async (id: number) => {
   }
 };
 
+const syncPolling = () => {
+  const hasActive = ingestJobs.value.some((j) =>
+    ['PENDING', 'PARSING', 'EMBEDDING'].includes(j.status)
+  );
+  if (hasActive && !pollTimer) {
+    pollTimer = window.setInterval(() => {
+      loadAll();
+    }, 2000);
+  } else if (!hasActive && pollTimer) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+};
+
 const loadAll = async () => {
   try {
-    const [s, list, jobs, ev, pStats] = await Promise.all([
+    const [s, courseList, list, jobs, ev, pStats] = await Promise.all([
       api.getRagStats(),
+      api.listAdminCourses(),
       api.listAdminLessons(),
       api.listIngestJobs(),
       api.getLatestEval(),
       api.getProgressStats(),
     ]);
     stats.value = s;
+    courses.value = courseList;
     lessons.value = list;
     ingestJobs.value = jobs;
     if (ev && !('empty' in ev)) evalReport.value = ev;
     progressStats.value = pStats;
+    if (!selectedBookCourseId.value && courseList.length > 0) {
+      selectedBookCourseId.value = courseList[0].id;
+    }
     if (!selectedId.value && list.length > 0) {
       await selectLesson(list[0].id);
     }
+    syncPolling();
   } catch (err: any) {
     showToast(`工程台数据加载失败：${err?.message || err}`);
   }
 };
 
 onMounted(() => loadAll());
+onUnmounted(() => {
+  if (pollTimer) {
+    window.clearInterval(pollTimer);
+    pollTimer = null;
+  }
+});
+
+const openCreateCourseModal = () => {
+  newCourseTitle.value = '';
+  newCourseSubtitle.value = '';
+  newCourseIsFree.value = true;
+  newCoursePriceYuan.value = '0';
+  showCreateCourseModal.value = true;
+};
+
+const handleCreateCourse = async () => {
+  const trimmed = newCourseTitle.value.trim();
+  if (!trimmed) {
+    showToast('请先填写课程标题');
+    return;
+  }
+  creatingCourse.value = true;
+  try {
+    const yuan = Math.max(0, Number.parseFloat(newCoursePriceYuan.value || '0') || 0);
+    const created = await api.createAdminCourse({
+      title: trimmed,
+      subtitle: newCourseSubtitle.value.trim(),
+      isFree: newCourseIsFree.value,
+      priceCents: newCourseIsFree.value ? 0 : Math.round(yuan * 100),
+    });
+    showCreateCourseModal.value = false;
+    await loadAll();
+    selectedBookCourseId.value = created.id;
+    showToast(`课程 #${created.id}《${created.title}》创建成功，已自动选中，可直接上传整书`);
+  } catch (err: any) {
+    showToast(`新建课程失败：${err?.message || err}`);
+  } finally {
+    creatingCourse.value = false;
+  }
+};
+
+const handleBookImportUpload = async (e: Event) => {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file || !selectedBookCourseId.value) return;
+  importingBook.value = true;
+  try {
+    const res = await api.importCourseBook(
+      selectedBookCourseId.value,
+      file,
+      bookImportMode.value,
+      bookFreeFirstLesson.value
+    );
+    expandedJobIds.value[res.jobId] = true;
+    showToast(
+      `整书《${res.fileName}》已提交拆书入库（主任务 #${res.jobId}，模式：${res.importMode}），正在自动拆章拆节并扇出向量化`
+    );
+    await loadAll();
+  } catch (err: any) {
+    showToast(`整书导入失败：${err?.message || err}`);
+  } finally {
+    importingBook.value = false;
+    input.value = '';
+  }
+};
+
+const handleRetryJob = async (jobId: number) => {
+  try {
+    await api.retryIngestJob(jobId);
+    showToast(`已重新投递小节任务 #${jobId} 到 RabbitMQ`);
+    await loadAll();
+  } catch (err: any) {
+    showToast(`重试失败：${err?.message || err}`);
+  }
+};
+
+const toggleJobExpand = (jobId: number) => {
+  expandedJobIds.value[jobId] = !expandedJobIds.value[jobId];
+};
+
+const courseTitleById = (courseId: number) => {
+  return courses.value.find((c) => c.id === courseId)?.title || `Course #${courseId}`;
+};
 
 const handleSave = async () => {
   if (!selectedId.value) return;
@@ -378,6 +504,78 @@ const modeLabel = (mode: string) => {
 
     <!-- TAB 1: 讲义编校与入库流水线 -->
     <template v-if="activeTab === 'editor'">
+      <!-- 整书导入（自动拆章拆节 + MQ 扇出） -->
+      <section
+        class="reveal reveal-2 rounded-lg border border-line bg-surface px-5 py-4 flex flex-wrap items-center justify-between gap-4"
+      >
+        <div class="space-y-1">
+          <div class="text-xs font-semibold text-ink flex items-center gap-2">
+            <BookOpen class="w-4 h-4 text-vermilion" aria-hidden="true" />
+            整书上传与自动拆章拆节（PDF TOC / Markdown #·## / 固定页兜底 → MQ 扇出入库）
+          </div>
+          <p class="text-[11px] text-ink-3">
+            上传整本 PDF/MD 后自动拆为多章多小节写入 <code class="font-mono">lessons</code>，再为每节扇出独立向量化子任务。
+          </p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <select
+            v-model="selectedBookCourseId"
+            aria-label="选择目标课程"
+            class="h-8 px-2.5 rounded-md border border-line bg-paper text-xs text-ink focus:outline-none focus:border-vermilion"
+          >
+            <option v-for="c in courses" :key="c.id" :value="c.id">
+              课程 #{{ c.id }} · {{ c.title }}
+            </option>
+          </select>
+
+          <button
+            type="button"
+            @click="openCreateCourseModal"
+            class="h-8 px-2.5 rounded-md border border-line bg-paper hover:border-vermilion hover:text-vermilion text-xs text-ink font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+          >
+            <Plus class="w-3.5 h-3.5" aria-hidden="true" />
+            新建课程
+          </button>
+
+          <select
+            v-model="bookImportMode"
+            aria-label="导入模式"
+            class="h-8 px-2.5 rounded-md border border-line bg-paper text-xs text-ink focus:outline-none focus:border-vermilion"
+          >
+            <option value="APPEND">追加章节 (APPEND)</option>
+            <option value="REPLACE">覆盖整课 (REPLACE)</option>
+          </select>
+
+          <label class="flex items-center gap-1.5 text-xs text-ink-2 cursor-pointer select-none">
+            <input
+              v-model="bookFreeFirstLesson"
+              type="checkbox"
+              class="rounded accent-[var(--vermilion)]"
+            />
+            第 1 节试读
+          </label>
+
+          <input
+            ref="bookFileInputRef"
+            type="file"
+            accept=".pdf,.md,.txt"
+            class="hidden"
+            @change="handleBookImportUpload"
+          />
+          <button
+            type="button"
+            @click="bookFileInputRef?.click()"
+            :disabled="importingBook || !selectedBookCourseId"
+            class="h-8 px-3.5 rounded-md bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Loader2 v-if="importingBook" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+            <Upload v-else class="w-3.5 h-3.5" aria-hidden="true" />
+            {{ importingBook ? '正在上传整书…' : '上传整书 PDF / MD' }}
+          </button>
+        </div>
+      </section>
+
       <section
         class="reveal reveal-2 grid grid-cols-1 lg:grid-cols-12 rounded-lg border border-line bg-surface overflow-hidden min-h-[540px]"
       >
@@ -565,39 +763,139 @@ const modeLabel = (mode: string) => {
                   暂无异步入库任务记录。点击上方「保存并同步」或「上传 PDF/MD」即可触发完整 MQ 状态机流水线。
                 </td>
               </tr>
-              <tr
-                v-for="j in ingestJobs"
-                :key="j.id"
-                class="hover:bg-paper-2/50 transition-colors"
-              >
-                <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">#{{ j.id }}</td>
-                <td class="px-4 py-2.5 font-medium text-ink">
-                  Lesson #{{ j.lessonId }} · {{ j.fileName }}
-                </td>
-                <td class="px-4 py-2.5">
-                  <span class="px-1.5 py-0.5 rounded-[3px] border border-line bg-paper text-[10px] font-mono text-ink-2">
-                    {{ j.sourceFormat }}
-                  </span>
-                </td>
-                <td class="px-4 py-2.5">
-                  <span
-                    :class="[
-                      'px-2 py-0.5 rounded-[4px] border text-[10px] font-semibold font-mono',
-                      j.status === 'SUCCEEDED'
-                        ? 'border-celadon/35 bg-celadon-soft text-celadon'
-                        : j.status === 'FAILED'
-                          ? 'border-crimson/35 bg-crimson-soft text-crimson'
-                          : 'border-ochre/35 bg-ochre-soft text-ochre',
-                    ]"
-                  >
-                    {{ j.status }}
-                  </span>
-                </td>
-                <td class="px-4 py-2.5 font-mono text-ink-2 tabular-nums">
-                  {{ j.parentCount }} / {{ j.childCount }}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">{{ j.elapsedMs }} ms</td>
-              </tr>
+              <template v-for="j in ingestJobs" :key="j.id">
+                <tr class="hover:bg-paper-2/50 transition-colors">
+                  <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">
+                    <div class="inline-flex items-center gap-1">
+                      <button
+                        v-if="j.jobType === 'BOOK_IMPORT' && j.children && j.children.length > 0"
+                        type="button"
+                        @click="toggleJobExpand(j.id)"
+                        class="p-0.5 rounded hover:bg-paper-3 text-ink-2 cursor-pointer"
+                        :aria-label="expandedJobIds[j.id] ? '收起子任务' : '展开子任务'"
+                      >
+                        <ChevronDown v-if="expandedJobIds[j.id]" class="w-3.5 h-3.5" />
+                        <ChevronRight v-else class="w-3.5 h-3.5" />
+                      </button>
+                      <span>#{{ j.id }}</span>
+                    </div>
+                  </td>
+                  <td class="px-4 py-2.5 font-medium text-ink">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span
+                        v-if="j.jobType === 'BOOK_IMPORT'"
+                        class="px-1.5 py-px rounded-[3px] border border-vermilion/35 bg-vermilion/10 text-vermilion text-[10px] font-semibold"
+                      >
+                        整书导入
+                      </span>
+                      <span v-if="j.jobType === 'BOOK_IMPORT'">
+                        {{ courseTitleById(j.courseId) }} · {{ j.fileName }}
+                      </span>
+                      <span v-else>
+                        Lesson #{{ j.lessonId }} · {{ j.fileName }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="j.jobType === 'BOOK_IMPORT' && (j.totalLessons ?? 0) > 0"
+                      class="mt-1.5 flex items-center gap-2"
+                    >
+                      <div class="w-36 h-1.5 rounded-full bg-paper-3 overflow-hidden">
+                        <div
+                          class="h-full bg-celadon transition-all duration-300"
+                          :style="{
+                            width: `${Math.min(100, Math.round(((j.processedLessons ?? 0) / (j.totalLessons || 1)) * 100))}%`,
+                          }"
+                        />
+                      </div>
+                      <span class="font-mono text-[10px] text-ink-3 tabular-nums">
+                        {{ j.processedLessons ?? 0 }} / {{ j.totalLessons }} 节
+                      </span>
+                    </div>
+                    <div v-if="j.errorMessage" class="mt-1 text-[10.5px] text-crimson font-normal">
+                      {{ j.errorMessage }}
+                    </div>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    <span class="px-1.5 py-0.5 rounded-[3px] border border-line bg-paper text-[10px] font-mono text-ink-2">
+                      {{ j.sourceFormat }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    <div class="inline-flex items-center gap-1.5">
+                      <span
+                        :class="[
+                          'px-2 py-0.5 rounded-[4px] border text-[10px] font-semibold font-mono',
+                          j.status === 'SUCCEEDED'
+                            ? 'border-celadon/35 bg-celadon-soft text-celadon'
+                            : j.status === 'FAILED' || j.status === 'PARTIAL_FAILED'
+                              ? 'border-crimson/35 bg-crimson-soft text-crimson'
+                              : 'border-ochre/35 bg-ochre-soft text-ochre',
+                        ]"
+                      >
+                        {{ j.status }}
+                      </span>
+                      <button
+                        v-if="j.status === 'FAILED' && j.lessonId"
+                        type="button"
+                        @click="handleRetryJob(j.id)"
+                        class="px-1.5 py-0.5 rounded border border-line hover:border-vermilion hover:text-vermilion text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <RotateCcw class="w-2.5 h-2.5" />
+                        重试
+                      </button>
+                    </div>
+                  </td>
+                  <td class="px-4 py-2.5 font-mono text-ink-2 tabular-nums">
+                    {{ j.parentCount }} / {{ j.childCount }}
+                  </td>
+                  <td class="px-4 py-2.5 font-mono text-ink-3 tabular-nums">{{ j.elapsedMs }} ms</td>
+                </tr>
+
+                <!-- 展开的整书子任务行 -->
+                <tr
+                  v-for="child in expandedJobIds[j.id] ? (j.children || []) : []"
+                  :key="child.id"
+                  class="bg-paper-2/40 text-[11px]"
+                >
+                  <td class="px-4 py-2 pl-9 font-mono text-ink-3 tabular-nums">↳ #{{ child.id }}</td>
+                  <td class="px-4 py-2 text-ink-2">
+                    <div>Lesson #{{ child.lessonId }} · {{ child.fileName }}</div>
+                    <div v-if="child.errorMessage" class="text-[10px] text-crimson mt-0.5">
+                      {{ child.errorMessage }}
+                    </div>
+                  </td>
+                  <td class="px-4 py-2 font-mono text-[10px] text-ink-3">SUB</td>
+                  <td class="px-4 py-2">
+                    <div class="inline-flex items-center gap-1.5">
+                      <span
+                        :class="[
+                          'px-1.5 py-0.5 rounded-[3px] border text-[10px] font-mono',
+                          child.status === 'SUCCEEDED'
+                            ? 'border-celadon/35 bg-celadon-soft text-celadon'
+                            : child.status === 'FAILED'
+                              ? 'border-crimson/35 bg-crimson-soft text-crimson'
+                              : 'border-ochre/35 bg-ochre-soft text-ochre',
+                        ]"
+                      >
+                        {{ child.status }}
+                      </span>
+                      <button
+                        v-if="child.status === 'FAILED'"
+                        type="button"
+                        @click="handleRetryJob(child.id)"
+                        class="px-1.5 py-0.5 rounded border border-line hover:border-vermilion hover:text-vermilion text-[10px] inline-flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <RotateCcw class="w-2.5 h-2.5" />
+                        重试
+                      </button>
+                    </div>
+                  </td>
+                  <td class="px-4 py-2 font-mono text-ink-3 tabular-nums">
+                    {{ child.parentCount }} / {{ child.childCount }}
+                  </td>
+                  <td class="px-4 py-2 font-mono text-ink-3 tabular-nums">{{ child.elapsedMs }} ms</td>
+                </tr>
+              </template>
             </tbody>
           </table>
         </div>
@@ -904,5 +1202,92 @@ const modeLabel = (mode: string) => {
         </div>
       </section>
     </template>
+
+    <!-- 新建课程弹窗 -->
+    <div
+      v-if="showCreateCourseModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 backdrop-blur-[2px] p-4"
+      @click.self="showCreateCourseModal = false"
+    >
+      <div class="w-full max-w-md rounded-xl border border-line bg-surface shadow-xl overflow-hidden">
+        <div class="px-5 py-3.5 border-b border-line flex items-center justify-between">
+          <div class="font-serif text-sm font-semibold text-ink">新建课程（生成独立 Course ID）</div>
+          <button
+            type="button"
+            @click="showCreateCourseModal = false"
+            class="p-1 rounded hover:bg-paper-2 text-ink-3 hover:text-ink cursor-pointer"
+            aria-label="关闭"
+          >
+            <X class="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <form class="p-5 space-y-4" @submit.prevent="handleCreateCourse">
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-ink">课程标题 <span class="text-vermilion">*</span></label>
+            <input
+              v-model="newCourseTitle"
+              type="text"
+              maxlength="128"
+              required
+              placeholder="例如：JVM 性能调优与 GC 垃圾回收实战指南"
+              class="w-full h-9 px-3 rounded-md border border-line bg-paper text-xs text-ink focus:outline-none focus:border-vermilion"
+            />
+          </div>
+
+          <div class="space-y-1.5">
+            <label class="block text-xs font-medium text-ink">课程简介</label>
+            <textarea
+              v-model="newCourseSubtitle"
+              rows="2"
+              maxlength="256"
+              placeholder="一句话介绍课程涵盖的核心内容（选填）"
+              class="w-full px-3 py-2 rounded-md border border-line bg-paper text-xs text-ink focus:outline-none focus:border-vermilion resize-none"
+            />
+          </div>
+
+          <div class="flex items-center justify-between gap-4 pt-1">
+            <label class="flex items-center gap-2 text-xs text-ink cursor-pointer select-none">
+              <input
+                v-model="newCourseIsFree"
+                type="checkbox"
+                class="rounded accent-[var(--vermilion)]"
+              />
+              免费公开课（所有账号可直接学习与 RAG 召回）
+            </label>
+          </div>
+
+          <div v-if="!newCourseIsFree" class="space-y-1.5">
+            <label class="block text-xs font-medium text-ink">课程售价（元）</label>
+            <input
+              v-model="newCoursePriceYuan"
+              type="number"
+              min="0"
+              step="1"
+              placeholder="例如：99"
+              class="w-36 h-9 px-3 rounded-md border border-line bg-paper text-xs text-ink font-mono focus:outline-none focus:border-vermilion"
+            />
+          </div>
+
+          <div class="pt-2 flex items-center justify-end gap-2 border-t border-line">
+            <button
+              type="button"
+              @click="showCreateCourseModal = false"
+              class="h-8 px-3 rounded-md border border-line bg-paper hover:bg-paper-2 text-xs text-ink-2 cursor-pointer"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              :disabled="creatingCourse || !newCourseTitle.trim()"
+              class="h-8 px-4 rounded-md bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Loader2 v-if="creatingCourse" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+              {{ creatingCourse ? '创建中…' : '创建并选中' }}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
   </main>
 </template>

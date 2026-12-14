@@ -9,7 +9,6 @@ import jieba
 @dataclass
 class DocChunk:
     section_title: str
-    anchor_id: str
     chunk_index: int
     content: str
     tsv_text: str
@@ -18,16 +17,8 @@ class DocChunk:
 @dataclass
 class ParentSection:
     section_title: str
-    anchor_id: str
     parent_content: str
     children: List[DocChunk] = field(default_factory=list)
-
-
-def slugify_heading(title: str) -> str:
-    """Deterministic anchor id matching frontend heading slug."""
-    cleaned = re.sub(r"[^\w\u4e00-\u9fff\-\s]", "", title.strip().lower())
-    cleaned = re.sub(r"\s+", "-", cleaned)
-    return cleaned or "section"
 
 
 STOPWORDS = {
@@ -135,9 +126,8 @@ def chunk_markdown_parent_child(
     - Child: Tight ~260-char sub-chunks with 40-char overlap (maximizes vector & keyword precision).
     """
     lines = markdown_content.splitlines()
-    raw_sections: List[tuple[str, str, str]] = []
+    raw_sections: List[tuple[str, str]] = []
     current_title = lesson_title
-    current_anchor = slugify_heading(lesson_title)
     buf: List[str] = []
     in_code = False
 
@@ -151,20 +141,19 @@ def chunk_markdown_parent_child(
             if m:
                 body_text = "\n".join(buf).strip()
                 if body_text:
-                    raw_sections.append((current_title, current_anchor, body_text))
+                    raw_sections.append((current_title, body_text))
                 current_title = m.group(2).strip()
-                current_anchor = slugify_heading(current_title)
                 buf = []
                 continue
         buf.append(line)
 
     tail_body = "\n".join(buf).strip()
     if tail_body:
-        raw_sections.append((current_title, current_anchor, tail_body))
+        raw_sections.append((current_title, tail_body))
 
     parents: List[ParentSection] = []
     global_idx = 0
-    for sec_title, anchor_id, body in raw_sections:
+    for sec_title, body in raw_sections:
         header = f"【{course_title} > {chapter_title} > {lesson_title} > {sec_title}】"
         parent_text = f"{header}\n{body}"[:2000]
         sub_chunks = _split_preserving_code_blocks(body, max_chars=260, overlap=40)
@@ -174,7 +163,6 @@ def chunk_markdown_parent_child(
             child_list.append(
                 DocChunk(
                     section_title=sec_title,
-                    anchor_id=anchor_id,
                     chunk_index=global_idx,
                     content=enriched,
                     tsv_text=tokenize_for_tsv(enriched),
@@ -184,7 +172,6 @@ def chunk_markdown_parent_child(
         parents.append(
             ParentSection(
                 section_title=sec_title,
-                anchor_id=anchor_id,
                 parent_content=parent_text,
                 children=child_list,
             )

@@ -4,7 +4,6 @@ import com.zhiyuan.entity.UserStudyNote;
 import com.zhiyuan.repository.UserStudyNoteRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -18,7 +17,7 @@ public class StudyNoteService {
     private static final Logger log = LoggerFactory.getLogger(StudyNoteService.class);
 
     private final UserStudyNoteRepository noteRepository;
-    private final RabbitTemplate rabbitTemplate;
+    private final OutboxService outboxService;
 
     @Value("${zhiyuan.rabbit.exchange}")
     private String ragExchange;
@@ -29,9 +28,9 @@ public class StudyNoteService {
     @Value("${zhiyuan.rabbit.routing-key-note-deleted}")
     private String noteDeletedRoutingKey;
 
-    public StudyNoteService(UserStudyNoteRepository noteRepository, RabbitTemplate rabbitTemplate) {
+    public StudyNoteService(UserStudyNoteRepository noteRepository, OutboxService outboxService) {
         this.noteRepository = noteRepository;
-        this.rabbitTemplate = rabbitTemplate;
+        this.outboxService = outboxService;
     }
 
     public List<UserStudyNote> listNotes(Long userId, Long lessonId) {
@@ -55,16 +54,18 @@ public class StudyNoteService {
         note.setUpdatedAt(OffsetDateTime.now());
         UserStudyNote saved = noteRepository.save(note);
 
-        try {
-            rabbitTemplate.convertAndSend(ragExchange, noteUpdatedRoutingKey, Map.of(
-                    "event", "user.note.updated",
-                    "noteId", saved.getId(),
-                    "userId", userId
-            ));
-            log.info("Published user.note.updated noteId={} userId={}", saved.getId(), userId);
-        } catch (Exception e) {
-            log.warn("RabbitMQ publish failed for noteId={}: {}", saved.getId(), e.getMessage());
-        }
+        outboxService.enqueueAndTryPublish(
+                ragExchange,
+                noteUpdatedRoutingKey,
+                "STUDY_NOTE",
+                saved.getId(),
+                Map.of(
+                        "event", "user.note.updated",
+                        "noteId", saved.getId(),
+                        "userId", userId
+                )
+        );
+        log.info("Enqueued outbox user.note.updated noteId={} userId={}", saved.getId(), userId);
         return saved;
     }
 
@@ -77,15 +78,17 @@ public class StudyNoteService {
         }
         noteRepository.delete(note);
 
-        try {
-            rabbitTemplate.convertAndSend(ragExchange, noteDeletedRoutingKey, Map.of(
-                    "event", "user.note.deleted",
-                    "noteId", noteId,
-                    "userId", userId
-            ));
-        } catch (Exception e) {
-            log.warn("RabbitMQ publish failed for note delete noteId={}: {}", noteId, e.getMessage());
-        }
+        outboxService.enqueueAndTryPublish(
+                ragExchange,
+                noteDeletedRoutingKey,
+                "STUDY_NOTE",
+                noteId,
+                Map.of(
+                        "event", "user.note.deleted",
+                        "noteId", noteId,
+                        "userId", userId
+                )
+        );
         return Map.of("deleted", true, "noteId", noteId);
     }
 }

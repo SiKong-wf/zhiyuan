@@ -6,4 +6,6 @@ import java.util.List;
 
 public interface RagIngestJobRepository extends JpaRepository<RagIngestJob, Long> {
     List<RagIngestJob> findTop20ByOrderByCreatedAtDesc();
+    List<RagIngestJob> findTop20ByParentJobIdIsNullOrderByCreatedAtDesc();
+    List<RagIngestJob> findByParentJobIdOrderByIdAsc(Long parentJobId);
 }

@@ -13,8 +13,20 @@ public class RagIngestJob {
     @Column(name = "course_id", nullable = false)
     private Long courseId;
 
-    @Column(name = "lesson_id", nullable = false)
+    @Column(name = "lesson_id")
     private Long lessonId;
+
+    @Column(name = "job_type", nullable = false, length = 24)
+    private String jobType = "LESSON_SYNC";
+
+    @Column(name = "parent_job_id")
+    private Long parentJobId;
+
+    @Column(name = "total_lessons", nullable = false)
+    private Integer totalLessons = 0;
+
+    @Column(name = "processed_lessons", nullable = false)
+    private Integer processedLessons = 0;
 
     @Column(name = "file_name", nullable = false, length = 256)
     private String fileName = "";
@@ -49,6 +61,14 @@ public class RagIngestJob {
     public void setCourseId(Long courseId) { this.courseId = courseId; }
     public Long getLessonId() { return lessonId; }
     public void setLessonId(Long lessonId) { this.lessonId = lessonId; }
+    public String getJobType() { return jobType; }
+    public void setJobType(String jobType) { this.jobType = jobType; }
+    public Long getParentJobId() { return parentJobId; }
+    public void setParentJobId(Long parentJobId) { this.parentJobId = parentJobId; }
+    public Integer getTotalLessons() { return totalLessons; }
+    public void setTotalLessons(Integer totalLessons) { this.totalLessons = totalLessons; }
+    public Integer getProcessedLessons() { return processedLessons; }
+    public void setProcessedLessons(Integer processedLessons) { this.processedLessons = processedLessons; }
     public String getFileName() { return fileName; }
     public void setFileName(String fileName) { this.fileName = fileName; }
     public String getSourceFormat() { return sourceFormat; }

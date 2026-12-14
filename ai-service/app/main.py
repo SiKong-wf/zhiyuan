@@ -43,6 +43,35 @@ redis.call('PEXPIRE', key, window + 2000)
 return {1, count + 1}
 """
 
+TOKEN_RESERVE_LUA = """
+local key = KEYS[1]
+local reserve = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local used = tonumber(redis.call('GET', key) or '0')
+if used + reserve > limit then
+    return {0, used}
+end
+local after = redis.call('INCRBY', key, reserve)
+redis.call('EXPIRE', key, ttl)
+return {1, after}
+"""
+
+TOKEN_SETTLE_LUA = """
+local key = KEYS[1]
+local delta = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+local after = redis.call('INCRBY', key, delta)
+if after < 0 then
+    redis.call('SET', key, 0)
+    after = 0
+end
+redis.call('EXPIRE', key, ttl)
+return after
+"""
+
+ESTIMATED_RESERVE_TOKENS = 500
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -106,11 +135,25 @@ def _sse(event: str, data: Dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _get_user_daily_token_limit(user_id: int) -> int:
+    try:
+        with get_pg_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT daily_token_limit FROM users WHERE id = %s AND deleted_at IS NULL", (user_id,))
+                row = cur.fetchone()
+                if row and row["daily_token_limit"]:
+                    return int(row["daily_token_limit"])
+    except Exception:
+        pass
+    return settings.daily_token_limit
+
+
 def _check_rate_and_quota(user_id: int) -> Dict[str, Any]:
     r = get_redis_client()
     now_ms = int(time.time() * 1000)
     rate_key = f"zhiyuan:rate:ai:{user_id}"
     token_key = f"zhiyuan:quota:tokens:{date.today().isoformat()}:{user_id}"
+    daily_limit = _get_user_daily_token_limit(user_id)
     try:
         res = r.eval(
             SLIDING_WINDOW_LUA,
@@ -123,25 +166,35 @@ def _check_rate_and_quota(user_id: int) -> Dict[str, Any]:
         )
         allowed = int(res[0]) == 1
         in_window = int(res[1])
-        used_tokens = int(r.get(token_key) or 0)
         if not allowed:
-            return {"allowed": False, "reason": f"提问过于频繁（每分钟上限 {settings.rate_limit_per_minute} 次，当前窗口 {in_window} 次），请稍后再试。"}
-        if used_tokens >= settings.daily_token_limit:
-            return {"allowed": False, "reason": f"今日 AI 助教 Token 配额已用尽（{used_tokens}/{settings.daily_token_limit}），请明日再试。"}
-        return {"allowed": True, "requestsInWindow": in_window, "usedTokensToday": used_tokens}
+            return {"allowed": False, "reservedTokens": 0, "reason": f"提问过于频繁（每分钟上限 {settings.rate_limit_per_minute} 次，当前窗口 {in_window} 次），请稍后再试。"}
+
+        reserve_res = r.eval(
+            TOKEN_RESERVE_LUA,
+            1,
+            token_key,
+            ESTIMATED_RESERVE_TOKENS,
+            daily_limit,
+            86400 * 2,
+        )
+        token_ok = int(reserve_res[0]) == 1
+        used_tokens = int(reserve_res[1])
+        if not token_ok:
+            return {"allowed": False, "reservedTokens": 0, "reason": f"今日 AI 助教 Token 配额已用尽（{used_tokens}/{daily_limit}），请明日再试。"}
+        return {"allowed": True, "requestsInWindow": in_window, "usedTokensToday": used_tokens, "reservedTokens": ESTIMATED_RESERVE_TOKENS}
     except Exception as exc:
         logger.warning("Redis rate-limit check failed (fail-open): %s", exc)
-        return {"allowed": True}
+        return {"allowed": True, "reservedTokens": 0}
 
 
-def _record_token_usage(user_id: int, total_tokens: int) -> None:
-    if total_tokens <= 0:
+def _settle_token_usage(user_id: int, actual_tokens: int, reserved_tokens: int = 0) -> None:
+    delta = actual_tokens - reserved_tokens
+    if delta == 0:
         return
     try:
         r = get_redis_client()
         token_key = f"zhiyuan:quota:tokens:{date.today().isoformat()}:{user_id}"
-        r.incrby(token_key, total_tokens)
-        r.expire(token_key, 86400 * 2)
+        r.eval(TOKEN_SETTLE_LUA, 1, token_key, delta, 86400 * 2)
     except Exception:
         pass
 
@@ -201,7 +254,7 @@ def _save_message(
                     INSERT INTO tutor_messages
                         (conversation_id, role, content, rewritten_query, selected_text,
                          sources_json, trace_json, is_refused)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s)
                     """,
                     (
                         conversation_id,
@@ -340,8 +393,8 @@ def get_conversation_messages(
             "content": r["content"],
             "rewrittenQuery": r["rewritten_query"] or None,
             "selectedText": r["selected_text"] or None,
-            "sources": json.loads(r["sources_json"] or "[]"),
-            "trace": json.loads(r["trace_json"] or "{}") or None,
+            "sources": json.loads(r["sources_json"] or "[]") if isinstance(r["sources_json"], str) else (r["sources_json"] or []),
+            "trace": (json.loads(r["trace_json"] or "{}") if isinstance(r["trace_json"], str) else (r["trace_json"] or {})) or None,
             "refused": bool(r["is_refused"]),
             "createdAt": r["created_at"].isoformat(),
         }
@@ -369,10 +422,11 @@ async def tutor_chat_stream(
     req: ChatRequest,
     x_user_id: int = Header(default=1001, alias="X-User-Id"),
 ):
-    # 1. Atomic Redis Lua Sliding-Window Rate Limit + Daily Token Quota Gate
+    # 1. Atomic Redis Lua Sliding-Window Rate Limit + Atomic Token Pre-Reserve Gate
     quota_check = _check_rate_and_quota(x_user_id)
     if not quota_check.get("allowed", True):
         raise HTTPException(status_code=429, detail=quota_check.get("reason", "Too Many Requests"))
+    reserved_tokens = int(quota_check.get("reservedTokens", 0))
 
     trace_id = uuid.uuid4().hex[:16]
     t_start = time.perf_counter()
@@ -430,7 +484,6 @@ async def tutor_chat_stream(
             "lessonId": int(ch["lesson_id"]),
             "lessonTitle": ch["lesson_title"],
             "sectionTitle": ch["section_title"],
-            "anchorId": ch["anchor_id"],
             "isFree": bool(ch["is_free"]),
             "sourceType": ch["source_type"],
             "isPrivateNote": ch.get("owner_user_id") is not None,
@@ -468,6 +521,7 @@ async def tutor_chat_stream(
             )
             yield _sse("refused", {"message": reason, "hasPurchases": len(learner.purchased_course_ids) > 0})
             yield _sse("done", {"traceId": trace_id, "conversationId": conv_id, "retrievalMs": retrieval_ms, "ttftMs": int((time.perf_counter() - t_start) * 1000)})
+            _settle_token_usage(x_user_id, 0, reserved_tokens)
             _save_message(conv_id, "assistant", reason, rewritten_query=effective_query, trace=trace_payload, is_refused=True)
             _log_query(trace_id, x_user_id, req.query, effective_query, intent, learner.current_lesson_id, [], retrieval_ms, 0, 0, 0, True)
             return
@@ -500,7 +554,7 @@ async def tutor_chat_stream(
             yield _sse("error", {"message": f"大模型调用异常：{exc}"})
 
         answer_text = "".join(full_answer)
-        _record_token_usage(x_user_id, prompt_tokens + completion_tokens)
+        _settle_token_usage(x_user_id, prompt_tokens + completion_tokens, reserved_tokens)
         _save_message(
             conv_id,
             "assistant",
@@ -594,7 +648,7 @@ def rag_stats():
                 SELECT c.id AS course_id, c.title AS course_title,
                        COUNT(DISTINCT l.id) AS lesson_count,
                        COUNT(DISTINCT p.id) AS parent_count,
-                       COUNT(DISTINCT k.id) FILTER (WHERE k.owner_user_id IS NULL) AS chunk_count,
+                       COUNT(DISTINCT k.id) AS chunk_count,
                        MAX(k.updated_at) AS last_synced_at
                 FROM courses c
                 LEFT JOIN lessons l ON l.course_id = c.id
@@ -606,7 +660,7 @@ def rag_stats():
             )
             by_course = cur.fetchall()
 
-            cur.execute("SELECT COUNT(*) AS cnt FROM course_knowledge_chunk WHERE owner_user_id IS NOT NULL")
+            cur.execute("SELECT COUNT(*) AS cnt FROM user_private_chunk")
             private_chunks = int(cur.fetchone()["cnt"])
 
             cur.execute(

@@ -182,7 +182,7 @@ def run_full_evaluation(run_name: str = "知源 RAG 三策略对比评测") -> D
             cur.execute(
                 """
                 INSERT INTO rag_eval_runs (run_name, embedder, case_count, summary_json, details_json)
-                VALUES (%s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s::jsonb, %s::jsonb)
                 RETURNING id, created_at
                 """,
                 (
@@ -222,6 +222,6 @@ def get_latest_evaluation() -> Dict[str, Any] | None:
         "embedder": row["embedder"],
         "caseCount": int(row["case_count"]),
         "createdAt": row["created_at"].isoformat(),
-        "summary": json.loads(row["summary_json"]),
-        "details": json.loads(row["details_json"]),
+        "summary": json.loads(row["summary_json"]) if isinstance(row["summary_json"], str) else row["summary_json"],
+        "details": json.loads(row["details_json"]) if isinstance(row["details_json"], str) else row["details_json"],
     }

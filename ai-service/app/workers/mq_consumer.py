@@ -5,9 +5,11 @@ import time
 import pika
 
 from app.core.config import settings
+from app.core.db import get_pg_conn
 from app.rag.ingest import (
     delete_lesson_chunks,
     delete_user_note_chunks,
+    import_book,
     sync_lesson,
     sync_user_note,
 )
@@ -65,6 +67,7 @@ class RagMqConsumer:
                 for rk in (
                     "course.doc.updated",
                     "course.doc.deleted",
+                    "course.book.import",
                     "user.note.updated",
                     "user.note.deleted",
                 ):
@@ -77,9 +80,29 @@ class RagMqConsumer:
                     try:
                         payload = json.loads(body.decode("utf-8"))
                         event_name = payload.get("event", method.routing_key)
+                        msg_id = payload.get("msgId")
+
+                        # Enterprise consumer-side strict idempotency check via mq_consumed_log
+                        if msg_id:
+                            with get_pg_conn() as pg_conn:
+                                with pg_conn.cursor() as cur:
+                                    cur.execute("SELECT 1 FROM mq_consumed_log WHERE msg_id = %s", (msg_id,))
+                                    if cur.fetchone():
+                                        logger.info("MQ duplicate skipped idempotently msgId=%s event=%s", msg_id, event_name)
+                                        channel.basic_ack(delivery_tag=method.delivery_tag)
+                                        return
 
                         if event_name == "course.doc.deleted":
                             res = delete_lesson_chunks(int(payload["lessonId"]))
+                        elif event_name == "course.book.import":
+                            res = import_book(
+                                course_id=int(payload["courseId"]),
+                                job_id=int(payload["jobId"]),
+                                file_path=str(payload["filePath"]),
+                                source_format=str(payload.get("sourceFormat", "PDF")),
+                                import_mode=str(payload.get("importMode", "APPEND")),
+                                free_first_lesson=bool(payload.get("freeFirstLesson", True)),
+                            )
                         elif event_name == "course.doc.updated":
                             res = sync_lesson(
                                 lesson_id=int(payload["lessonId"]),
@@ -87,6 +110,7 @@ class RagMqConsumer:
                                 job_id=int(payload["jobId"]) if payload.get("jobId") else None,
                                 file_path=payload.get("filePath"),
                                 source_format=payload.get("sourceFormat"),
+                                parent_job_id=int(payload["parentJobId"]) if payload.get("parentJobId") else None,
                             )
                         elif event_name == "user.note.updated":
                             res = sync_user_note(int(payload["noteId"]))
@@ -94,6 +118,22 @@ class RagMqConsumer:
                             res = delete_user_note_chunks(int(payload["noteId"]))
                         else:
                             res = {"status": "ignored"}
+
+                        if msg_id:
+                            try:
+                                with get_pg_conn() as pg_conn:
+                                    with pg_conn.cursor() as cur:
+                                        cur.execute(
+                                            """
+                                            INSERT INTO mq_consumed_log (msg_id, event_type)
+                                            VALUES (%s, %s)
+                                            ON CONFLICT (msg_id) DO NOTHING
+                                            """,
+                                            (msg_id, event_name),
+                                        )
+                                        pg_conn.commit()
+                            except Exception as log_exc:
+                                logger.warning("Failed writing mq_consumed_log msgId=%s: %s", msg_id, log_exc)
 
                         logger.info("MQ handled %s -> %s", event_name, res.get("status"))
                         channel.basic_ack(delivery_tag=method.delivery_tag)

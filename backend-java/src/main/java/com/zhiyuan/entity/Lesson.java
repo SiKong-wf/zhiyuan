@@ -37,8 +37,14 @@ public class Lesson {
     @Column(name = "estimated_minutes", nullable = false)
     private Integer estimatedMinutes = 8;
 
+    @Column(name = "deleted_at")
+    private OffsetDateTime deletedAt;
+
     @Column(name = "updated_at", nullable = false)
     private OffsetDateTime updatedAt = OffsetDateTime.now();
+
+    public OffsetDateTime getDeletedAt() { return deletedAt; }
+    public void setDeletedAt(OffsetDateTime deletedAt) { this.deletedAt = deletedAt; }
 
     public Long getId() { return id; }
     public void setId(Long id) { this.id = id; }

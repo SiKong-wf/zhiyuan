@@ -154,60 +154,112 @@ def hybrid_retrieve(
 
     with get_pg_conn() as conn:
         with conn.cursor() as cur:
-            # Path 1: Vector HNSW recall with MANDATORY dual-layer SQL pre-filter
+            # Enable pgvector 0.8+ iterative scan safely to prevent HNSW post-filtering holes
+            try:
+                cur.execute("SAVEPOINT sp_hnsw_iter")
+                cur.execute("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                cur.execute("RELEASE SAVEPOINT sp_hnsw_iter")
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT sp_hnsw_iter")
+
+            # Path 1A: Pure Public Course Vector HNSW recall (zero private-note graph pollution)
             cur.execute(
                 """
                 SELECT k.id, k.course_id, k.chapter_id, k.lesson_id, k.is_free,
-                       k.section_title, k.anchor_id, k.content, k.parent_id,
-                       k.owner_user_id, k.source_type,
+                       k.section_title, k.content, k.parent_id,
+                       NULL::BIGINT AS owner_user_id, 'COURSE' AS source_type,
                        c.title AS course_title, l.title AS lesson_title,
                        1 - (k.embedding <=> %s::vector) AS vec_sim
                 FROM course_knowledge_chunk k
                 JOIN courses c ON c.id = k.course_id
                 JOIN lessons l ON l.id = k.lesson_id
-                WHERE (
-                    (k.owner_user_id IS NULL AND (k.course_id = ANY(%s) OR k.is_free = TRUE))
-                    OR k.owner_user_id = %s
-                )
+                WHERE k.course_id = ANY(%s) OR k.is_free = TRUE
                 ORDER BY k.embedding <=> %s::vector
                 LIMIT 20
                 """,
-                (query_vec, allowed_ids, learner.user_id, query_vec),
+                (query_vec, allowed_ids, query_vec),
             )
-            vec_rows = cur.fetchall()
+            pub_vec_rows = cur.fetchall()
 
-            # Path 2: Keyword full-text GIN recall (skipped only in vector_only eval mode)
+            # Path 1B: Hash-Partitioned Private Knowledge Vector HNSW recall (hits only 1 shard)
+            cur.execute(
+                """
+                SELECT p.id, p.course_id, p.chapter_id, p.lesson_id, FALSE AS is_free,
+                       p.section_title, p.content, NULL::BIGINT AS parent_id,
+                       p.owner_user_id, p.source_type,
+                       c.title AS course_title, l.title AS lesson_title,
+                       1 - (p.embedding <=> %s::vector) AS vec_sim
+                FROM user_private_chunk p
+                JOIN courses c ON c.id = p.course_id
+                JOIN lessons l ON l.id = p.lesson_id
+                WHERE p.owner_user_id = %s
+                ORDER BY p.embedding <=> %s::vector
+                LIMIT 8
+                """,
+                (query_vec, learner.user_id, query_vec),
+            )
+            priv_vec_rows = cur.fetchall()
+
+            vec_rows = sorted(
+                [("pub", r) for r in pub_vec_rows] + [("priv", r) for r in priv_vec_rows],
+                key=lambda x: float(x[1]["vec_sim"]),
+                reverse=True,
+            )[:20]
+
+            # Path 2: Keyword full-text GIN recall across public + private partition
             kw_rows = []
             if mode != "vector_only" and or_tsquery:
                 cur.execute(
                     """
                     SELECT k.id, k.course_id, k.chapter_id, k.lesson_id, k.is_free,
-                           k.section_title, k.anchor_id, k.content, k.parent_id,
-                           k.owner_user_id, k.source_type,
+                           k.section_title, k.content, k.parent_id,
+                           NULL::BIGINT AS owner_user_id, 'COURSE' AS source_type,
                            c.title AS course_title, l.title AS lesson_title,
                            ts_rank_cd(k.tsv, to_tsquery('simple', %s)) AS kw_score
                     FROM course_knowledge_chunk k
                     JOIN courses c ON c.id = k.course_id
                     JOIN lessons l ON l.id = k.lesson_id
-                    WHERE (
-                        (k.owner_user_id IS NULL AND (k.course_id = ANY(%s) OR k.is_free = TRUE))
-                        OR k.owner_user_id = %s
-                    )
+                    WHERE (k.course_id = ANY(%s) OR k.is_free = TRUE)
                       AND k.tsv @@ to_tsquery('simple', %s)
                     ORDER BY kw_score DESC
                     LIMIT 20
                     """,
-                    (or_tsquery, allowed_ids, learner.user_id, or_tsquery),
+                    (or_tsquery, allowed_ids, or_tsquery),
                 )
-                kw_rows = cur.fetchall()
+                pub_kw_rows = cur.fetchall()
 
-            # Fuse candidates
+                cur.execute(
+                    """
+                    SELECT p.id, p.course_id, p.chapter_id, p.lesson_id, FALSE AS is_free,
+                           p.section_title, p.content, NULL::BIGINT AS parent_id,
+                           p.owner_user_id, p.source_type,
+                           c.title AS course_title, l.title AS lesson_title,
+                           ts_rank_cd(p.tsv, to_tsquery('simple', %s)) AS kw_score
+                    FROM user_private_chunk p
+                    JOIN courses c ON c.id = p.course_id
+                    JOIN lessons l ON l.id = p.lesson_id
+                    WHERE p.owner_user_id = %s
+                      AND p.tsv @@ to_tsquery('simple', %s)
+                    ORDER BY kw_score DESC
+                    LIMIT 8
+                    """,
+                    (or_tsquery, learner.user_id, or_tsquery),
+                )
+                priv_kw_rows = cur.fetchall()
+
+                kw_rows = sorted(
+                    [("pub", r) for r in pub_kw_rows] + [("priv", r) for r in priv_kw_rows],
+                    key=lambda x: float(x[1]["kw_score"]),
+                    reverse=True,
+                )[:20]
+
+            # Fuse candidates (keyed by (scope, id) to avoid PK collision between public & private tables)
             rrf_k = settings.rrf_k
-            candidates: Dict[int, Dict[str, Any]] = {}
+            candidates: Dict[tuple, Dict[str, Any]] = {}
 
-            for rank, row in enumerate(vec_rows, start=1):
-                cid = int(row["id"])
-                candidates[cid] = {
+            for rank, (scope, row) in enumerate(vec_rows, start=1):
+                ckey = (scope, int(row["id"]))
+                candidates[ckey] = {
                     **row,
                     "vec_sim": float(row["vec_sim"]),
                     "vec_rank": rank,
@@ -216,14 +268,14 @@ def hybrid_retrieve(
                     "rrf": (float(row["vec_sim"]) if mode == "vector_only" else 1.0 / (rrf_k + rank)),
                 }
 
-            for rank, row in enumerate(kw_rows, start=1):
-                cid = int(row["id"])
-                if cid in candidates:
-                    candidates[cid]["kw_score"] = float(row["kw_score"])
-                    candidates[cid]["kw_rank"] = rank
-                    candidates[cid]["rrf"] += 1.0 / (rrf_k + rank)
+            for rank, (scope, row) in enumerate(kw_rows, start=1):
+                ckey = (scope, int(row["id"]))
+                if ckey in candidates:
+                    candidates[ckey]["kw_score"] = float(row["kw_score"])
+                    candidates[ckey]["kw_rank"] = rank
+                    candidates[ckey]["rrf"] += 1.0 / (rrf_k + rank)
                 else:
-                    candidates[cid] = {
+                    candidates[ckey] = {
                         **row,
                         "vec_sim": 0.0,
                         "vec_rank": None,
@@ -278,7 +330,7 @@ def hybrid_retrieve(
 
     trace = {
         "mode": mode,
-        "sqlPermissionFilter": f"(owner IS NULL AND (course_id IN {learner.purchased_course_ids} OR is_free=true)) OR owner={learner.user_id}",
+        "sqlPermissionFilter": f"public(course_id IN {learner.purchased_course_ids} OR is_free=true) UNION private_shard(owner={learner.user_id})",
         "tokenizedKeywords": tokens[:8],
         "vectorHitCount": len(vec_rows),
         "keywordHitCount": len(kw_rows),

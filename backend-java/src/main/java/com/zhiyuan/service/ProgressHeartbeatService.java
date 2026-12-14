@@ -8,10 +8,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.jdbc.core.BatchPreparedStatementSetter;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.*;
@@ -22,20 +26,41 @@ public class ProgressHeartbeatService {
     private static final Logger log = LoggerFactory.getLogger(ProgressHeartbeatService.class);
     private static final String USER_SNAPSHOT_PREFIX = "progress:user:";
     private static final String DIRTY_SET_KEY = "progress:dirty_entries";
+    private static final String FLUSHING_SET_PREFIX = "progress:dirty_flushing:";
     private static final String FLUSH_LOCK_KEY = "zhiyuan:lock:progress:flush";
     private static final String METRIC_HEARTBEATS_KEY = "zhiyuan:metrics:heartbeat:total";
     private static final String METRIC_DB_FLUSHES_KEY = "zhiyuan:metrics:heartbeat:db_flushes";
+    private static final int BATCH_SIZE = 500;
+
+    private static final String NATIVE_BATCH_UPSERT_SQL = """
+            INSERT INTO user_lesson_progress
+                (user_id, course_id, lesson_id, read_percent, active_heading, stay_seconds, is_completed, last_read_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+            ON CONFLICT (user_id, lesson_id) DO UPDATE SET
+                course_id      = EXCLUDED.course_id,
+                read_percent   = GREATEST(user_lesson_progress.read_percent, EXCLUDED.read_percent),
+                active_heading = CASE
+                                     WHEN EXCLUDED.active_heading <> '' THEN EXCLUDED.active_heading
+                                     ELSE user_lesson_progress.active_heading
+                                 END,
+                stay_seconds   = GREATEST(user_lesson_progress.stay_seconds, EXCLUDED.stay_seconds),
+                is_completed   = user_lesson_progress.is_completed OR EXCLUDED.is_completed,
+                last_read_at   = NOW()
+            """;
 
     private final StringRedisTemplate redisTemplate;
     private final UserLessonProgressRepository progressRepository;
+    private final JdbcTemplate jdbcTemplate;
     private final DefaultRedisScript<Long> unlockScript;
 
     public ProgressHeartbeatService(
             StringRedisTemplate redisTemplate,
-            UserLessonProgressRepository progressRepository
+            UserLessonProgressRepository progressRepository,
+            JdbcTemplate jdbcTemplate
     ) {
         this.redisTemplate = redisTemplate;
         this.progressRepository = progressRepository;
+        this.jdbcTemplate = jdbcTemplate;
         this.unlockScript = new DefaultRedisScript<>();
         this.unlockScript.setLocation(new ClassPathResource("lua/unlock.lua"));
         this.unlockScript.setResultType(Long.class);
@@ -90,7 +115,8 @@ public class ProgressHeartbeatService {
     }
 
     /**
-     * Multi-instance safe batch coalescing flush protected by Redis distributed lock + atomic unlock.lua
+     * Enterprise dual-buffer RENAME + PostgreSQL native batch UPSERT protected by distributed lock + unlock.lua.
+     * Eliminates both SMEMBERS->SREM concurrent heartbeat loss and N+1 ORM flush bottlenecks.
      */
     @Scheduled(fixedDelay = 30000)
     @Transactional
@@ -106,60 +132,70 @@ public class ProgressHeartbeatService {
             return 0;
         }
 
+        String flushingKey = FLUSHING_SET_PREFIX + lockToken.substring(0, 8);
         int flushed = 0;
         try {
-            Set<String> dirtyEntries = redisTemplate.opsForSet().members(DIRTY_SET_KEY);
-            if (dirtyEntries == null || dirtyEntries.isEmpty()) {
+            if (!Boolean.TRUE.equals(redisTemplate.hasKey(DIRTY_SET_KEY))) {
+                return 0;
+            }
+            try {
+                // Atomic dual-buffer swap: new concurrent heartbeats seamlessly create a fresh DIRTY_SET_KEY
+                redisTemplate.rename(DIRTY_SET_KEY, flushingKey);
+            } catch (Exception e) {
                 return 0;
             }
 
+            Set<String> dirtyEntries = redisTemplate.opsForSet().members(flushingKey);
+            if (dirtyEntries == null || dirtyEntries.isEmpty()) {
+                redisTemplate.delete(flushingKey);
+                return 0;
+            }
+
+            List<ProgressRow> rowsToUpsert = new ArrayList<>(dirtyEntries.size());
             for (String entry : dirtyEntries) {
                 String[] parts = entry.split(":");
                 if (parts.length != 2) continue;
                 try {
-                    Long userId = Long.valueOf(parts[0]);
-                    Long lessonId = Long.valueOf(parts[1]);
+                    long userId = Long.parseLong(parts[0]);
+                    long lessonId = Long.parseLong(parts[1]);
                     String lessonKey = USER_SNAPSHOT_PREFIX + userId + ":lesson:" + lessonId;
                     Map<Object, Object> hash = redisTemplate.opsForHash().entries(lessonKey);
-                    if (hash.isEmpty()) {
-                        redisTemplate.opsForSet().remove(DIRTY_SET_KEY, entry);
+                    if (hash.isEmpty() || hash.get("course_id") == null) {
                         continue;
                     }
-                    Long courseId = Long.valueOf(String.valueOf(hash.get("course_id")));
+                    long courseId = Long.parseLong(String.valueOf(hash.get("course_id")));
                     int readPercent = Integer.parseInt(String.valueOf(hash.getOrDefault("read_percent", "0")));
                     String activeHeading = String.valueOf(hash.getOrDefault("active_heading", ""));
                     int staySeconds = Integer.parseInt(String.valueOf(hash.getOrDefault("stay_seconds", "0")));
-
-                    UserLessonProgress entity = progressRepository.findById(new UserLessonProgressId(userId, lessonId))
-                            .orElseGet(() -> {
-                                UserLessonProgress p = new UserLessonProgress();
-                                p.setUserId(userId);
-                                p.setCourseId(courseId);
-                                p.setLessonId(lessonId);
-                                return p;
-                            });
-                    entity.setCourseId(courseId);
-                    entity.setReadPercent(Math.max(entity.getReadPercent(), readPercent));
-                    if (!activeHeading.isBlank()) {
-                        entity.setActiveHeading(activeHeading);
-                    }
-                    entity.setStaySeconds(Math.max(entity.getStaySeconds(), staySeconds));
-                    if (readPercent >= 90) {
-                        entity.setIsCompleted(true);
-                    }
-                    entity.setLastReadAt(OffsetDateTime.now());
-                    progressRepository.save(entity);
-
-                    redisTemplate.opsForSet().remove(DIRTY_SET_KEY, entry);
-                    flushed++;
+                    boolean completed = readPercent >= 90;
+                    rowsToUpsert.add(new ProgressRow(userId, courseId, lessonId, readPercent, activeHeading, staySeconds, completed));
                 } catch (Exception e) {
-                    log.warn("Failed to flush progress entry {}: {}", entry, e.getMessage());
+                    log.warn("Skipped malformed progress entry {}: {}", entry, e.getMessage());
                 }
             }
+
+            for (int start = 0; start < rowsToUpsert.size(); start += BATCH_SIZE) {
+                List<ProgressRow> batch = rowsToUpsert.subList(start, Math.min(start + BATCH_SIZE, rowsToUpsert.size()));
+                executeNativeBatchUpsert(batch);
+                flushed += batch.size();
+            }
+
+            redisTemplate.delete(flushingKey);
             if (flushed > 0) {
                 redisTemplate.opsForValue().increment(METRIC_DB_FLUSHES_KEY, flushed);
-                log.info("Flushed {} coalesced reading snapshots to PostgreSQL (lock={})", flushed, lockToken.substring(0, 8));
+                log.info("Dual-buffer batch UPSERT flushed {} snapshots to PostgreSQL (lock={})", flushed, lockToken.substring(0, 8));
             }
+        } catch (Exception e) {
+            log.error("Batch progress flush failed, restoring entries to dirty set: {}", e.getMessage());
+            try {
+                Set<String> rollbackEntries = redisTemplate.opsForSet().members(flushingKey);
+                if (rollbackEntries != null && !rollbackEntries.isEmpty()) {
+                    redisTemplate.opsForSet().add(DIRTY_SET_KEY, rollbackEntries.toArray(new String[0]));
+                }
+                redisTemplate.delete(flushingKey);
+            } catch (Exception ignored) {
+            }
+            throw e;
         } finally {
             try {
                 redisTemplate.execute(unlockScript, List.of(FLUSH_LOCK_KEY), lockToken);
@@ -168,6 +204,37 @@ public class ProgressHeartbeatService {
         }
         return flushed;
     }
+
+    private void executeNativeBatchUpsert(List<ProgressRow> batch) {
+        jdbcTemplate.batchUpdate(NATIVE_BATCH_UPSERT_SQL, new BatchPreparedStatementSetter() {
+            @Override
+            public void setValues(PreparedStatement ps, int i) throws SQLException {
+                ProgressRow r = batch.get(i);
+                ps.setLong(1, r.userId());
+                ps.setLong(2, r.courseId());
+                ps.setLong(3, r.lessonId());
+                ps.setInt(4, r.readPercent());
+                ps.setString(5, r.activeHeading());
+                ps.setInt(6, r.staySeconds());
+                ps.setBoolean(7, r.completed());
+            }
+
+            @Override
+            public int getBatchSize() {
+                return batch.size();
+            }
+        });
+    }
+
+    private record ProgressRow(
+            long userId,
+            long courseId,
+            long lessonId,
+            int readPercent,
+            String activeHeading,
+            int staySeconds,
+            boolean completed
+    ) {}
 
     public Map<String, Object> getCoalescingStats() {
         long totalHeartbeats = 0;
@@ -196,7 +263,7 @@ public class ProgressHeartbeatService {
 
     /**
      * Built-in realistic burst benchmark: N concurrent heartbeat writes across M simulated users
-     * coalesced via Redis Hash and flushed once to PostgreSQL.
+     * coalesced via Redis Hash and flushed once via PostgreSQL native batch UPSERT.
      */
     public Map<String, Object> runCoalescingBenchmark(int totalRequests, int simulatedUsers) {
         int safeReq = Math.max(20, Math.min(2000, totalRequests));
@@ -305,22 +372,20 @@ public class ProgressHeartbeatService {
     }
 
     private void upsertProgressDirect(Long userId, Long courseId, Long lessonId, int readPercent, String activeHeading, int deltaSeconds) {
-        UserLessonProgress entity = progressRepository.findById(new UserLessonProgressId(userId, lessonId))
-                .orElseGet(() -> {
-                    UserLessonProgress p = new UserLessonProgress();
-                    p.setUserId(userId);
-                    p.setCourseId(courseId);
-                    p.setLessonId(lessonId);
-                    return p;
-                });
-        entity.setCourseId(courseId);
-        entity.setReadPercent(Math.max(entity.getReadPercent(), readPercent));
-        entity.setActiveHeading(activeHeading);
-        entity.setStaySeconds(entity.getStaySeconds() + deltaSeconds);
-        if (readPercent >= 90) {
-            entity.setIsCompleted(true);
-        }
-        entity.setLastReadAt(OffsetDateTime.now());
-        progressRepository.save(entity);
+        jdbcTemplate.update(
+                """
+                INSERT INTO user_lesson_progress
+                    (user_id, course_id, lesson_id, read_percent, active_heading, stay_seconds, is_completed, last_read_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+                ON CONFLICT (user_id, lesson_id) DO UPDATE SET
+                    course_id      = EXCLUDED.course_id,
+                    read_percent   = GREATEST(user_lesson_progress.read_percent, EXCLUDED.read_percent),
+                    active_heading = CASE WHEN EXCLUDED.active_heading <> '' THEN EXCLUDED.active_heading ELSE user_lesson_progress.active_heading END,
+                    stay_seconds   = user_lesson_progress.stay_seconds + ?,
+                    is_completed   = user_lesson_progress.is_completed OR EXCLUDED.is_completed,
+                    last_read_at   = NOW()
+                """,
+                userId, courseId, lessonId, readPercent, activeHeading, deltaSeconds, readPercent >= 90, deltaSeconds
+        );
     }
 }
