@@ -6,7 +6,9 @@ import com.zhiyuan.repository.UserLessonProgressRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.dao.DataAccessResourceFailureException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.data.redis.RedisConnectionFailureException;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
@@ -22,7 +24,9 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -30,27 +34,47 @@ import java.util.concurrent.*;
 public class ProgressHeartbeatService {
     private static final Logger log = LoggerFactory.getLogger(ProgressHeartbeatService.class);
     private static final String USER_SNAPSHOT_PREFIX = "progress:user:";
-    private static final String DIRTY_SET_KEY = "progress:dirty_entries";
-    private static final String FLUSHING_SET_PREFIX = "progress:dirty_flushing:";
+    private static final String BUFFER = "progress:v2:";
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+    private static final DefaultRedisScript<Long> HEARTBEAT = script("heartbeat");
+    private static final DefaultRedisScript<Long> ACK = script("ack_progress");
+
+    private static DefaultRedisScript<Long> script(String name) {
+        DefaultRedisScript<Long> result = new DefaultRedisScript<>();
+        result.setLocation(new ClassPathResource("lua/" + name + ".lua"));
+        result.setResultType(Long.class);
+        return result;
+    }
+
+    @Value("${zhiyuan.progress.direct:false}")
+    private boolean direct;
+
     private static final String FLUSH_LOCK_KEY = "zhiyuan:lock:progress:flush";
-    private static final String METRIC_HEARTBEATS_KEY = "zhiyuan:metrics:heartbeat:total";
-    private static final String METRIC_DB_FLUSHES_KEY = "zhiyuan:metrics:heartbeat:db_flushes";
+    private static final String METRIC_HEARTBEATS_KEY = "zhiyuan:metrics:heartbeat:v2:total";
+    private static final String METRIC_DB_FLUSHES_KEY = "zhiyuan:metrics:heartbeat:v2:db_flushes";
+    private static final String METRIC_SQL_CALLS_KEY = "zhiyuan:metrics:heartbeat:v2:sql_calls";
+    private static final String METRIC_DB_TX_KEY = "zhiyuan:metrics:heartbeat:v2:db_transactions";
     private static final int BATCH_SIZE = 500;
+    private static final long LOCK_TTL_MS = 25_000L;
+    private static final long LOCK_RENEW_INTERVAL_MS = 8_000L;
 
     private static final String NATIVE_BATCH_UPSERT_SQL = """
-            INSERT INTO user_lesson_progress
-                (user_id, course_id, lesson_id, read_percent, active_heading, stay_seconds, is_completed, last_read_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+            WITH accepted AS (
+                INSERT INTO progress_receipts(token) VALUES (?)
+                ON CONFLICT DO NOTHING RETURNING token
+            )
+            INSERT INTO user_lesson_progress AS p
+                (user_id, course_id, lesson_id, read_percent, latest_read_percent, active_heading, stay_seconds, is_completed, last_read_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? FROM accepted
             ON CONFLICT (user_id, lesson_id) DO UPDATE SET
-                course_id      = EXCLUDED.course_id,
-                read_percent   = GREATEST(user_lesson_progress.read_percent, EXCLUDED.read_percent),
-                active_heading = CASE
-                                     WHEN EXCLUDED.active_heading <> '' THEN EXCLUDED.active_heading
-                                     ELSE user_lesson_progress.active_heading
-                                 END,
-                stay_seconds   = GREATEST(user_lesson_progress.stay_seconds, EXCLUDED.stay_seconds),
-                is_completed   = user_lesson_progress.is_completed OR EXCLUDED.is_completed,
-                last_read_at   = NOW()
+                read_percent = GREATEST(p.read_percent, EXCLUDED.read_percent),
+                latest_read_percent = CASE WHEN EXCLUDED.last_read_at >= p.last_read_at
+                    THEN EXCLUDED.latest_read_percent ELSE p.latest_read_percent END,
+                active_heading = CASE WHEN EXCLUDED.last_read_at >= p.last_read_at
+                    AND EXCLUDED.active_heading <> '' THEN EXCLUDED.active_heading ELSE p.active_heading END,
+                stay_seconds = p.stay_seconds + EXCLUDED.stay_seconds,
+                is_completed = p.is_completed OR EXCLUDED.is_completed,
+                last_read_at = GREATEST(p.last_read_at, EXCLUDED.last_read_at)
             """;
 
     private final StringRedisTemplate redisTemplate;
@@ -58,6 +82,13 @@ public class ProgressHeartbeatService {
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate batchTransactionTemplate;
     private final DefaultRedisScript<Long> unlockScript;
+    private final DefaultRedisScript<Long> renewLockScript;
+    private final ScheduledExecutorService lockWatchdogExecutor =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "progress-lock-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
 
     public ProgressHeartbeatService(
             StringRedisTemplate redisTemplate,
@@ -73,6 +104,9 @@ public class ProgressHeartbeatService {
         this.unlockScript = new DefaultRedisScript<>();
         this.unlockScript.setLocation(new ClassPathResource("lua/unlock.lua"));
         this.unlockScript.setResultType(Long.class);
+        this.renewLockScript = new DefaultRedisScript<>();
+        this.renewLockScript.setLocation(new ClassPathResource("lua/renew_lock.lua"));
+        this.renewLockScript.setResultType(Long.class);
     }
 
     public Map<String, Object> recordHeartbeat(
@@ -83,34 +117,34 @@ public class ProgressHeartbeatService {
             String activeHeading,
             Integer deltaSeconds
     ) {
+        return recordHeartbeat(userId, courseId, lessonId, readPercent, activeHeading, deltaSeconds, null);
+    }
+
+    public Map<String, Object> recordHeartbeat(
+            Long userId,
+            Long courseId,
+            Long lessonId,
+            Integer readPercent,
+            String activeHeading,
+            Integer deltaSeconds,
+            Long eventTimeMs
+    ) {
         int safePercent = Math.max(0, Math.min(100, readPercent != null ? readPercent : 0));
         String safeHeading = activeHeading != null ? activeHeading : "";
         int safeDelta = Math.max(0, deltaSeconds != null ? deltaSeconds : 15);
-        String nowIso = OffsetDateTime.now().toString();
-
-        String userKey = USER_SNAPSHOT_PREFIX + userId;
-        String lessonKey = USER_SNAPSHOT_PREFIX + userId + ":lesson:" + lessonId;
+        long safeEventTimeMs = eventTimeMs != null && eventTimeMs > 0 ? eventTimeMs : System.currentTimeMillis();
+        OffsetDateTime eventTime = OffsetDateTime.ofInstant(Instant.ofEpochMilli(safeEventTimeMs), ZoneOffset.UTC);
+        String eventIso = eventTime.toString();
 
         try {
-            Map<String, String> snapshot = new HashMap<>();
-            snapshot.put("course_id", String.valueOf(courseId));
-            snapshot.put("lesson_id", String.valueOf(lessonId));
-            snapshot.put("read_percent", String.valueOf(safePercent));
-            snapshot.put("active_heading", safeHeading);
-            snapshot.put("updated_at", nowIso);
-
-            redisTemplate.opsForHash().putAll(userKey, snapshot);
-            redisTemplate.expire(userKey, Duration.ofDays(7));
-
-            redisTemplate.opsForHash().putAll(lessonKey, snapshot);
-            redisTemplate.opsForHash().increment(lessonKey, "stay_seconds", safeDelta);
-            redisTemplate.expire(lessonKey, Duration.ofDays(7));
-
-            redisTemplate.opsForSet().add(DIRTY_SET_KEY, userId + ":" + lessonId);
-            redisTemplate.opsForValue().increment(METRIC_HEARTBEATS_KEY);
-        } catch (Exception e) {
-            log.warn("Redis heartbeat write failed, falling back to direct DB upsert: {}", e.getMessage());
-            upsertProgressDirect(userId, courseId, lessonId, safePercent, safeHeading, safeDelta);
+            if (direct) {
+                upsertProgressDirect(userId, courseId, lessonId, safePercent, safeHeading, safeDelta, eventTime);
+            } else {
+                enqueue(BUFFER, userId, courseId, lessonId, safePercent, safeHeading, safeDelta, eventIso, safeEventTimeMs);
+            }
+        } catch (RedisConnectionFailureException ex) {
+            log.warn("Redis unavailable, writing progress directly");
+            upsertProgressDirect(userId, courseId, lessonId, safePercent, safeHeading, safeDelta, eventTime);
         }
 
         return Map.of(
@@ -118,19 +152,25 @@ public class ProgressHeartbeatService {
                 "courseId", courseId,
                 "lessonId", lessonId,
                 "readPercent", safePercent,
+                "latestReadPercent", safePercent,
                 "activeHeading", safeHeading,
-                "updatedAt", nowIso
+                "updatedAt", eventIso,
+                "eventTimeMs", safeEventTimeMs
         );
     }
 
-    /**
-     * Enterprise dual-buffer RENAME + per-batch PostgreSQL native UPSERT protected by distributed lock + unlock.lua.
-     * Each batch (up to BATCH_SIZE) runs in its own isolated transaction:
-     * - Prevents holding a DB connection during Redis lock/read phases and works even on self-invocation (benchmark).
-     * - Failed batches restore only their own entries back to the dirty set without rolling back succeeded batches.
-     * - DataIntegrityViolationException falls back to row-by-row isolation so one poison-pill row cannot block 499 valid rows.
-     */
-    @Scheduled(fixedDelay = 30000)
+    private void enqueue(String buffer, long user, long course, long lesson, int percent,
+                         String heading, int seconds, String timestamp, long eventTimeMs) {
+        String key = USER_SNAPSHOT_PREFIX + user;
+        Long stored = redisTemplate.execute(HEARTBEAT,
+                List.of(key, key + ":lesson:" + lesson, buffer + "pending", METRIC_HEARTBEATS_KEY),
+                Long.toString(user), Long.toString(course), Long.toString(lesson), Integer.toString(percent),
+                heading, Integer.toString(seconds), timestamp, UUID.randomUUID().toString(),
+                BUFFER.equals(buffer) ? "live" : "benchmark", Long.toString(eventTimeMs));
+        if (!Long.valueOf(1).equals(stored)) throw new IllegalStateException("Heartbeat not accepted");
+    }
+
+    @Scheduled(fixedDelayString = "${zhiyuan.progress.flush-ms:30000}")
     public int flushDirtyProgressToDatabase() {
         String lockToken = UUID.randomUUID().toString();
         Boolean acquired;
@@ -143,282 +183,268 @@ public class ProgressHeartbeatService {
             return 0;
         }
 
-        String flushingKey = FLUSHING_SET_PREFIX + lockToken.substring(0, 8);
-        int flushed = 0;
-        int discardedPoisonRows = 0;
-        Set<String> failedEntries = new LinkedHashSet<>();
-        boolean batchesStarted = false;
+        ScheduledFuture<?> watchdogTask = lockWatchdogExecutor.scheduleAtFixedRate(() -> {
+            try {
+                Long renewed = redisTemplate.execute(
+                        renewLockScript,
+                        List.of(FLUSH_LOCK_KEY),
+                        lockToken,
+                        String.valueOf(LOCK_TTL_MS)
+                );
+                if (renewed == null || renewed == 0L) {
+                    log.debug("Progress flush lock watchdog noticed lock no longer owned (lock={})", lockToken.substring(0, 8));
+                }
+            } catch (Exception ex) {
+                log.warn("Progress flush lock renewal failed: {}", ex.getMessage());
+            }
+        }, LOCK_RENEW_INTERVAL_MS, LOCK_RENEW_INTERVAL_MS, TimeUnit.MILLISECONDS);
         try {
-            if (!Boolean.TRUE.equals(redisTemplate.hasKey(DIRTY_SET_KEY))) {
-                return 0;
+            DrainMetrics metrics = drainWithMetrics(BUFFER, null);
+            if (metrics.rowsApplied > 0) {
+                redisTemplate.opsForValue().increment(METRIC_DB_FLUSHES_KEY, metrics.rowsApplied);
             }
-            try {
-                // Atomic dual-buffer swap: new concurrent heartbeats seamlessly create a fresh DIRTY_SET_KEY
-                redisTemplate.rename(DIRTY_SET_KEY, flushingKey);
-            } catch (Exception e) {
-                return 0;
+            if (metrics.sqlCalls > 0) {
+                redisTemplate.opsForValue().increment(METRIC_SQL_CALLS_KEY, metrics.sqlCalls);
             }
-
-            Set<String> dirtyEntries = redisTemplate.opsForSet().members(flushingKey);
-            if (dirtyEntries == null || dirtyEntries.isEmpty()) {
-                redisTemplate.delete(flushingKey);
-                return 0;
+            if (metrics.transactions > 0) {
+                redisTemplate.opsForValue().increment(METRIC_DB_TX_KEY, metrics.transactions);
             }
-
-            List<ProgressRow> rowsToUpsert = new ArrayList<>(dirtyEntries.size());
-            for (String entry : dirtyEntries) {
-                String[] parts = entry.split(":");
-                if (parts.length != 2) continue;
-                try {
-                    long userId = Long.parseLong(parts[0]);
-                    long lessonId = Long.parseLong(parts[1]);
-                    String lessonKey = USER_SNAPSHOT_PREFIX + userId + ":lesson:" + lessonId;
-                    Map<Object, Object> hash = redisTemplate.opsForHash().entries(lessonKey);
-                    if (hash.isEmpty() || hash.get("course_id") == null) {
-                        continue;
-                    }
-                    long courseId = Long.parseLong(String.valueOf(hash.get("course_id")));
-                    int readPercent = Integer.parseInt(String.valueOf(hash.getOrDefault("read_percent", "0")));
-                    String activeHeading = String.valueOf(hash.getOrDefault("active_heading", ""));
-                    int staySeconds = Integer.parseInt(String.valueOf(hash.getOrDefault("stay_seconds", "0")));
-                    boolean completed = readPercent >= 90;
-                    rowsToUpsert.add(new ProgressRow(userId, courseId, lessonId, readPercent, activeHeading, staySeconds, completed));
-                } catch (Exception e) {
-                    log.warn("Skipped malformed progress entry {}: {}", entry, e.getMessage());
-                }
-            }
-
-            batchesStarted = true;
-            for (int start = 0; start < rowsToUpsert.size(); start += BATCH_SIZE) {
-                int end = Math.min(start + BATCH_SIZE, rowsToUpsert.size());
-                List<ProgressRow> batch = rowsToUpsert.subList(start, end);
-                try {
-                    batchTransactionTemplate.executeWithoutResult(status -> executeNativeBatchUpsert(batch));
-                    flushed += batch.size();
-                    removeEntriesFromTempSet(flushingKey, batch);
-                } catch (DataIntegrityViolationException dive) {
-                    // Batch rolled back; isolate poison-pill rows individually so valid rows in the same batch still persist
-                    log.warn("Batch [{}-{}) hit data integrity error, isolating row-by-row: {}", start, end, dive.getMessage());
-                    IsolationOutcome outcome = isolateBatchRowByRow(batch, flushingKey, failedEntries);
-                    flushed += outcome.flushed();
-                    discardedPoisonRows += outcome.discarded();
-                    if (outcome.dbUnavailable()) {
-                        addEntriesToFailed(rowsToUpsert.subList(end, rowsToUpsert.size()), failedEntries);
-                        break;
-                    }
-                } catch (DataAccessResourceFailureException darfe) {
-                    // Database connection unavailable: fail fast and restore current + remaining batches for next cycle
-                    log.error("Database unavailable at batch [{}-{}), deferring remaining {} rows: {}",
-                            start, end, rowsToUpsert.size() - start, darfe.getMessage());
-                    addEntriesToFailed(rowsToUpsert.subList(start, rowsToUpsert.size()), failedEntries);
-                    break;
-                } catch (Exception batchEx) {
-                    // Transient error on this batch only: roll back this batch, restore its entries, continue next batch
-                    log.error("Batch [{}-{}) flush failed, restoring {} entries for retry: {}",
-                            start, end, batch.size(), batchEx.getMessage());
-                    addEntriesToFailed(batch, failedEntries);
-                }
-            }
-
-            if (!failedEntries.isEmpty()) {
-                redisTemplate.opsForSet().add(DIRTY_SET_KEY, failedEntries.toArray(new String[0]));
-            }
-            redisTemplate.delete(flushingKey);
-
-            if (flushed > 0) {
-                redisTemplate.opsForValue().increment(METRIC_DB_FLUSHES_KEY, flushed);
-                log.info("Dual-buffer per-batch UPSERT finished: flushed={}, deferred={}, discardedPoison={} (lock={})",
-                        flushed, failedEntries.size(), discardedPoisonRows, lockToken.substring(0, 8));
-            } else if (!failedEntries.isEmpty() || discardedPoisonRows > 0) {
-                log.warn("Dual-buffer per-batch UPSERT flushed 0 rows: deferred={}, discardedPoison={} (lock={})",
-                        failedEntries.size(), discardedPoisonRows, lockToken.substring(0, 8));
-            }
-        } catch (Exception e) {
-            log.error("Progress flush aborted unexpectedly, restoring entries to dirty set: {}", e.getMessage());
-            try {
-                if (!batchesStarted) {
-                    Set<String> rollbackEntries = redisTemplate.opsForSet().members(flushingKey);
-                    if (rollbackEntries != null && !rollbackEntries.isEmpty()) {
-                        redisTemplate.opsForSet().add(DIRTY_SET_KEY, rollbackEntries.toArray(new String[0]));
-                    }
-                } else if (!failedEntries.isEmpty()) {
-                    redisTemplate.opsForSet().add(DIRTY_SET_KEY, failedEntries.toArray(new String[0]));
-                }
-                redisTemplate.delete(flushingKey);
-            } catch (Exception ignored) {
-            }
-            throw e;
+            return metrics.rowsApplied;
         } finally {
+            watchdogTask.cancel(false);
             try {
                 redisTemplate.execute(unlockScript, List.of(FLUSH_LOCK_KEY), lockToken);
             } catch (Exception ignored) {
             }
         }
-        return flushed;
     }
 
-    private IsolationOutcome isolateBatchRowByRow(
-            List<ProgressRow> batch,
-            String flushingKey,
-            Set<String> failedEntries
-    ) {
-        int rowFlushed = 0;
-        int discarded = 0;
-        for (int i = 0; i < batch.size(); i++) {
-            ProgressRow row = batch.get(i);
+    private static final class DrainMetrics {
+        int rowsApplied = 0;
+        int sqlCalls = 0;
+        int transactions = 0;
+    }
+
+    // A fixed in-flight hash survives restarts. A new hash is promoted only after its predecessor is drained.
+    private DrainMetrics drainWithMetrics(String buffer, List<UUID> appliedTokensOut) {
+        DrainMetrics metrics = new DrainMetrics();
+        String frozen = buffer + "processing";
+        persistFrozen(frozen, metrics, appliedTokensOut);
+        if (Boolean.TRUE.equals(redisTemplate.hasKey(buffer + "pending"))
+                && Boolean.TRUE.equals(redisTemplate.renameIfAbsent(buffer + "pending", frozen))) {
+            persistFrozen(frozen, metrics, appliedTokensOut);
+        }
+        return metrics;
+    }
+
+    private void persistFrozen(String frozen, DrainMetrics metrics, List<UUID> appliedTokensOut) {
+        List<ProgressRow> batch = new ArrayList<>(BATCH_SIZE);
+        for (Object json : redisTemplate.opsForHash().values(frozen)) {
             try {
-                batchTransactionTemplate.executeWithoutResult(status -> executeNativeBatchUpsert(List.of(row)));
-                rowFlushed++;
-                removeEntriesFromTempSet(flushingKey, List.of(row));
-            } catch (DataIntegrityViolationException rowDive) {
-                // Permanently invalid row (e.g. deleted user/course/lesson FK): drop to prevent infinite retry loop
-                discarded++;
-                removeEntriesFromTempSet(flushingKey, List.of(row));
-                log.warn("Discarded poison-pill progress row {}: {}", row.entryKey(), rowDive.getMessage());
-            } catch (DataAccessResourceFailureException darfe) {
-                log.error("Database unavailable during row isolation at {}: {}", row.entryKey(), darfe.getMessage());
-                addEntriesToFailed(batch.subList(i, batch.size()), failedEntries);
-                return new IsolationOutcome(rowFlushed, discarded, true);
-            } catch (Exception rowEx) {
-                log.warn("Transient failure isolating progress row {}, deferring retry: {}", row.entryKey(), rowEx.getMessage());
-                failedEntries.add(row.entryKey());
+                batch.add(MAPPER.readValue(json.toString(), ProgressRow.class));
+            } catch (java.io.IOException ex) {
+                throw new IllegalStateException("Invalid frozen heartbeat", ex);
+            }
+            if (batch.size() == BATCH_SIZE) {
+                persistBatch(frozen, batch, metrics, appliedTokensOut);
+                batch.clear();
             }
         }
-        return new IsolationOutcome(rowFlushed, discarded, false);
+        persistBatch(frozen, batch, metrics, appliedTokensOut);
     }
 
-    private void addEntriesToFailed(List<ProgressRow> rows, Set<String> failedEntries) {
-        for (ProgressRow row : rows) {
-            failedEntries.add(row.entryKey());
-        }
-    }
-
-    private void removeEntriesFromTempSet(String flushingKey, List<ProgressRow> rows) {
-        if (rows.isEmpty()) return;
+    private void persistBatch(String frozen, List<ProgressRow> batch, DrainMetrics metrics, List<UUID> appliedTokensOut) {
+        if (batch.isEmpty()) return;
+        int applied;
         try {
-            Object[] members = rows.stream().map(ProgressRow::entryKey).toArray();
-            redisTemplate.opsForSet().remove(flushingKey, members);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private record IsolationOutcome(int flushed, int discarded, boolean dbUnavailable) {}
-
-    private void executeNativeBatchUpsert(List<ProgressRow> batch) {
-        jdbcTemplate.batchUpdate(NATIVE_BATCH_UPSERT_SQL, new BatchPreparedStatementSetter() {
-            @Override
-            public void setValues(PreparedStatement ps, int i) throws SQLException {
-                ProgressRow r = batch.get(i);
-                ps.setLong(1, r.userId());
-                ps.setLong(2, r.courseId());
-                ps.setLong(3, r.lessonId());
-                ps.setInt(4, r.readPercent());
-                ps.setString(5, r.activeHeading());
-                ps.setInt(6, r.staySeconds());
-                ps.setBoolean(7, r.completed());
+            metrics.transactions++;
+            metrics.sqlCalls++;
+            applied = Objects.requireNonNull(batchTransactionTemplate.execute(status -> {
+                int[] updates = jdbcTemplate.batchUpdate(NATIVE_BATCH_UPSERT_SQL, new BatchPreparedStatementSetter() {
+                    public void setValues(PreparedStatement ps, int i) throws SQLException {
+                        ProgressRow row = batch.get(i);
+                        int latestPct = row.latestReadPercent != null ? row.latestReadPercent : row.readPercent;
+                        ps.setObject(1, row.token);
+                        ps.setLong(2, row.userId);
+                        ps.setLong(3, row.courseId);
+                        ps.setLong(4, row.lessonId);
+                        ps.setInt(5, row.readPercent);
+                        ps.setInt(6, latestPct);
+                        ps.setString(7, row.activeHeading != null ? row.activeHeading : "");
+                        ps.setInt(8, row.staySeconds);
+                        ps.setBoolean(9, row.readPercent >= 90);
+                        ps.setObject(10, OffsetDateTime.parse(row.updatedAt));
+                    }
+                    public int getBatchSize() { return batch.size(); }
+                });
+                return (int) Arrays.stream(updates).filter(n -> n != 0).count();
+            }));
+            if (appliedTokensOut != null) {
+                for (ProgressRow row : batch) {
+                    appliedTokensOut.add(row.token);
+                }
             }
-
-            @Override
-            public int getBatchSize() {
-                return batch.size();
+        } catch (DataIntegrityViolationException ex) {
+            if (batch.size() > 1) {
+                for (ProgressRow row : batch) {
+                    persistBatch(frozen, List.of(row), metrics, appliedTokensOut);
+                }
+                return;
             }
-        });
+            ProgressRow row = batch.get(0);
+            // Preserve rejected rows separately for inspection, without blocking valid traffic.
+            redisTemplate.opsForHash().put(frozen + ":rejected", row.token.toString(),
+                    MAPPER.valueToTree(row).toString());
+            log.error("Quarantined invalid heartbeat {}", row.token, ex);
+            applied = 0;
+        }
+        List<String> args = new ArrayList<>();
+        for (ProgressRow row : batch) {
+            args.add(row.userId + ":" + row.lessonId);
+            args.add(row.token.toString());
+        }
+        redisTemplate.execute(ACK, List.of(frozen), args.toArray());
+        metrics.rowsApplied += applied;
     }
 
-    private record ProgressRow(
-            long userId,
-            long courseId,
-            long lessonId,
-            int readPercent,
-            String activeHeading,
-            int staySeconds,
-            boolean completed
-    ) {
-        String entryKey() {
-            return userId + ":" + lessonId;
-        }
-    }
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private record ProgressRow(UUID token, long userId, long courseId, long lessonId,
+                               int readPercent, Integer latestReadPercent,
+                               String activeHeading, int staySeconds, String updatedAt, Long eventTimeMs) {}
 
     public Map<String, Object> getCoalescingStats() {
         long totalHeartbeats = 0;
         long totalDbFlushes = 0;
+        long totalSqlCalls = 0;
+        long totalTransactions = 0;
         long pendingDirty = 0;
         try {
             String hb = redisTemplate.opsForValue().get(METRIC_HEARTBEATS_KEY);
             String fl = redisTemplate.opsForValue().get(METRIC_DB_FLUSHES_KEY);
-            Long sz = redisTemplate.opsForSet().size(DIRTY_SET_KEY);
+            String sql = redisTemplate.opsForValue().get(METRIC_SQL_CALLS_KEY);
+            String tx = redisTemplate.opsForValue().get(METRIC_DB_TX_KEY);
+            long sz = redisTemplate.opsForHash().size(BUFFER + "pending") + redisTemplate.opsForHash().size(BUFFER + "processing");
             totalHeartbeats = hb != null ? Long.parseLong(hb) : 0;
             totalDbFlushes = fl != null ? Long.parseLong(fl) : 0;
-            pendingDirty = sz != null ? sz : 0;
+            totalSqlCalls = sql != null ? Long.parseLong(sql) : 0;
+            totalTransactions = tx != null ? Long.parseLong(tx) : 0;
+            pendingDirty = sz;
         } catch (Exception ignored) {
         }
         double reductionPct = totalHeartbeats > 0
                 ? Math.max(0.0, (1.0 - ((double) (totalDbFlushes + pendingDirty) / totalHeartbeats)) * 100.0)
                 : 0.0;
 
+        String status;
+        if (totalHeartbeats == 0 && pendingDirty == 0) {
+            status = "IDLE";
+        } else if (totalDbFlushes == 0 && pendingDirty > 0) {
+            status = "INCOMPLETE";
+        } else if (pendingDirty > 0) {
+            status = "PENDING_DRAIN";
+        } else {
+            status = "READY";
+        }
+
         Map<String, Object> res = new LinkedHashMap<>();
+        res.put("status", status);
         res.put("totalHeartbeatsAbsorbed", totalHeartbeats);
         res.put("totalDbFlushes", totalDbFlushes);
+        res.put("totalSqlBatchCalls", totalSqlCalls);
+        res.put("totalDbTransactions", totalTransactions);
         res.put("pendingDirtyEntries", pendingDirty);
-        res.put("writeReductionPercent", Math.round(reductionPct * 100.0) / 100.0);
+        res.put("writeReductionPercent", "READY".equals(status) && totalDbFlushes > 0 ? Math.round(reductionPct * 100.0) / 100.0 : null);
         return res;
     }
 
-    /**
-     * Built-in realistic burst benchmark: N concurrent heartbeat writes across M simulated users
-     * coalesced via Redis Hash and flushed once via PostgreSQL native batch UPSERT.
-     */
+    // Service-level measurement only. Independent buffers and synthetic IDs exclude other requests.
     public Map<String, Object> runCoalescingBenchmark(int totalRequests, int simulatedUsers) {
-        int safeReq = Math.max(20, Math.min(2000, totalRequests));
-        int safeUsers = Math.max(1, Math.min(50, simulatedUsers));
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(32, safeReq));
-        List<Long> latenciesNs = Collections.synchronizedList(new ArrayList<>(safeReq));
-
-        long startNs = System.nanoTime();
-        CountDownLatch latch = new CountDownLatch(safeReq);
-        for (int i = 0; i < safeReq; i++) {
-            final int idx = i;
-            pool.submit(() -> {
-                long t0 = System.nanoTime();
-                try {
-                    long simUid = 9000L + (idx % safeUsers);
-                    int pct = Math.min(100, (idx * 7) % 101);
-                    recordHeartbeat(simUid, 1L, 101L, pct, "压测模拟小节", 1);
-                } finally {
-                    latenciesNs.add(System.nanoTime() - t0);
-                    latch.countDown();
-                }
+        int requests = Math.max(20, Math.min(2000, totalRequests));
+        int users = Math.min(requests, Math.max(1, Math.min(50, simulatedUsers)));
+        String buffer = "progress:benchmark:" + UUID.randomUUID() + ":";
+        long base = ThreadLocalRandom.current().nextLong(-9000000000000000L, -1000000000L);
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(32, requests));
+        List<Callable<Long>> tasks = new ArrayList<>();
+        for (int i = 0; i < requests; i++) {
+            long uid = base + i % users;
+            tasks.add(() -> {
+                long start = System.nanoTime();
+                long nowMs = System.currentTimeMillis();
+                enqueue(buffer, uid, 1, 101, 50, "benchmark", 1,
+                        OffsetDateTime.ofInstant(Instant.ofEpochMilli(nowMs), ZoneOffset.UTC).toString(), nowMs);
+                return System.nanoTime() - start;
             });
         }
+        long start = System.nanoTime();
+        List<Long> times = new ArrayList<>();
+        List<UUID> appliedTokens = new ArrayList<>();
         try {
-            latch.await(30, TimeUnit.SECONDS);
-        } catch (InterruptedException e) {
+            for (Future<Long> result : pool.invokeAll(tasks, 30, TimeUnit.SECONDS)) {
+                try { times.add(result.get()); }
+                catch (ExecutionException | CancellationException ex) { log.warn("Benchmark request failed", ex); }
+            }
+            long drainStart = System.nanoTime();
+            DrainMetrics drainMetrics = drainWithMetrics(buffer, appliedTokens);
+            long drainElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - drainStart);
+            int rows = drainMetrics.rowsApplied;
+            long elapsed = Math.max(1, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+            Long seconds = jdbcTemplate.queryForObject("""
+                    SELECT COALESCE(sum(stay_seconds),0) FROM user_lesson_progress
+                    WHERE user_id >= ? AND user_id < ? AND lesson_id=101
+                    """, Long.class, base, base + users);
+            long verifiedSeconds = seconds != null ? seconds : 0L;
+            long driftSeconds = Math.abs(verifiedSeconds - times.size());
+            boolean complete = times.size() == requests && rows == users && driftSeconds == 0;
+            Collections.sort(times);
+            Map<String,Object> report = new LinkedHashMap<>();
+            report.put("scope", "service");
+            report.put("status", complete ? "COMPLETED" : "INCOMPLETE");
+            report.put("complete", complete);
+            report.put("totalRequests", requests);
+            report.put("successfulRequests", times.size());
+            report.put("errorRate", requests > 0 ? Math.round((1.0 - times.size() / (double) requests) * 10000) / 100.0 : 0.0);
+            report.put("simulatedUsers", users);
+            report.put("uniqueUserLessonPairs", users);
+            report.put("dbRowsFlushed", rows);
+            report.put("sqlBatchCalls", drainMetrics.sqlCalls);
+            report.put("dbTransactions", drainMetrics.transactions);
+            report.put("drainElapsedMs", drainElapsedMs);
+            report.put("verifiedSeconds", verifiedSeconds);
+            report.put("durationDriftSeconds", driftSeconds);
+            report.put("writeReductionPercent", complete ? Math.round((1.0 - rows / (double) requests) * 10000) / 100.0 : null);
+            report.put("totalElapsedMs", elapsed);
+            report.put("qps", complete ? Math.round(times.size() * 1000.0 / elapsed) : null);
+            report.put("avgLatencyMs", Math.round((times.stream().mapToLong(Long::longValue).average().orElse(0) / 1e6) * 100.0) / 100.0);
+            report.put("p95LatencyMs", percentile(times, 0.95));
+            report.put("p99LatencyMs", percentile(times, 0.99));
+            report.put("overallStats", getCoalescingStats());
+            return report;
+        } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
+            throw new IllegalStateException("Benchmark interrupted", ex);
         } finally {
-            pool.shutdown();
+            pool.shutdownNow();
+            for (String suffix : List.of("pending", "processing", "processing:rejected")) {
+                redisTemplate.expire(buffer + suffix, Duration.ofMinutes(10));
+            }
+            jdbcTemplate.update("DELETE FROM user_lesson_progress WHERE user_id >= ? AND user_id < ? AND lesson_id=101",
+                    base, base + users);
+            if (!appliedTokens.isEmpty()) {
+                try {
+                    jdbcTemplate.batchUpdate("DELETE FROM progress_receipts WHERE token = ?", new BatchPreparedStatementSetter() {
+                        public void setValues(PreparedStatement ps, int i) throws SQLException {
+                            ps.setObject(1, appliedTokens.get(i));
+                        }
+                        public int getBatchSize() { return appliedTokens.size(); }
+                    });
+                } catch (Exception ignored) {
+                }
+            }
         }
-        long totalElapsedMs = Math.max(1, (System.nanoTime() - startNs) / 1_000_000);
-        int flushedRows = flushDirtyProgressToDatabase();
+    }
 
-        Collections.sort(latenciesNs);
-        double avgMs = latenciesNs.stream().mapToLong(Long::longValue).average().orElse(0) / 1_000_000.0;
-        double p95Ms = latenciesNs.isEmpty() ? 0 : latenciesNs.get((int) (latenciesNs.size() * 0.95)) / 1_000_000.0;
-        double p99Ms = latenciesNs.isEmpty() ? 0 : latenciesNs.get(Math.min(latenciesNs.size() - 1, (int) (latenciesNs.size() * 0.99))) / 1_000_000.0;
-        double qps = (safeReq * 1000.0) / totalElapsedMs;
-        double reductionPct = safeReq > 0 ? (1.0 - ((double) Math.max(1, flushedRows) / safeReq)) * 100.0 : 0.0;
-
-        Map<String, Object> report = new LinkedHashMap<>();
-        report.put("totalRequests", safeReq);
-        report.put("simulatedUsers", safeUsers);
-        report.put("dbRowsFlushed", flushedRows);
-        report.put("writeReductionPercent", Math.round(reductionPct * 100.0) / 100.0);
-        report.put("totalElapsedMs", totalElapsedMs);
-        report.put("qps", Math.round(qps));
-        report.put("avgLatencyMs", Math.round(avgMs * 100.0) / 100.0);
-        report.put("p95LatencyMs", Math.round(p95Ms * 100.0) / 100.0);
-        report.put("p99LatencyMs", Math.round(p99Ms * 100.0) / 100.0);
-        report.put("overallStats", getCoalescingStats());
-        return report;
+    private static double percentile(List<Long> times, double p) {
+        return times.isEmpty() ? 0 : Math.round(times.get((int) Math.ceil(times.size() * p) - 1) / 1e4) / 100.0;
     }
 
     @Transactional
@@ -435,6 +461,7 @@ public class ProgressHeartbeatService {
         entity.setIsCompleted(completed);
         if (completed) {
             entity.setReadPercent(100);
+            entity.setLatestReadPercent(100);
         }
         entity.setLastReadAt(OffsetDateTime.now());
         progressRepository.save(entity);
@@ -451,11 +478,14 @@ public class ProgressHeartbeatService {
         try {
             Map<Object, Object> hash = redisTemplate.opsForHash().entries(USER_SNAPSHOT_PREFIX + userId);
             if (!hash.isEmpty() && hash.containsKey("lesson_id")) {
+                int readPct = Integer.parseInt(String.valueOf(hash.getOrDefault("read_percent", "0")));
+                int latestPct = Integer.parseInt(String.valueOf(hash.getOrDefault("latest_read_percent", String.valueOf(readPct))));
                 return Map.of(
                         "source", "redis",
                         "courseId", Long.valueOf(String.valueOf(hash.get("course_id"))),
                         "lessonId", Long.valueOf(String.valueOf(hash.get("lesson_id"))),
-                        "readPercent", Integer.parseInt(String.valueOf(hash.getOrDefault("read_percent", "0"))),
+                        "readPercent", readPct,
+                        "latestReadPercent", latestPct,
                         "activeHeading", String.valueOf(hash.getOrDefault("active_heading", ""))
                 );
             }
@@ -469,26 +499,33 @@ public class ProgressHeartbeatService {
                         "courseId", p.getCourseId(),
                         "lessonId", p.getLessonId(),
                         "readPercent", p.getReadPercent(),
+                        "latestReadPercent", p.getLatestReadPercent() != null ? p.getLatestReadPercent() : p.getReadPercent(),
                         "activeHeading", p.getActiveHeading()
                 ))
                 .orElse(Collections.emptyMap());
     }
 
-    private void upsertProgressDirect(Long userId, Long courseId, Long lessonId, int readPercent, String activeHeading, int deltaSeconds) {
+    private void upsertProgressDirect(
+            Long userId, Long courseId, Long lessonId,
+            int readPercent, String activeHeading, int deltaSeconds, OffsetDateTime eventTime
+    ) {
         jdbcTemplate.update(
                 """
                 INSERT INTO user_lesson_progress
-                    (user_id, course_id, lesson_id, read_percent, active_heading, stay_seconds, is_completed, last_read_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
+                    (user_id, course_id, lesson_id, read_percent, latest_read_percent, active_heading, stay_seconds, is_completed, last_read_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (user_id, lesson_id) DO UPDATE SET
-                    course_id      = EXCLUDED.course_id,
-                    read_percent   = GREATEST(user_lesson_progress.read_percent, EXCLUDED.read_percent),
-                    active_heading = CASE WHEN EXCLUDED.active_heading <> '' THEN EXCLUDED.active_heading ELSE user_lesson_progress.active_heading END,
-                    stay_seconds   = user_lesson_progress.stay_seconds + ?,
-                    is_completed   = user_lesson_progress.is_completed OR EXCLUDED.is_completed,
-                    last_read_at   = NOW()
+                    course_id           = EXCLUDED.course_id,
+                    read_percent        = GREATEST(user_lesson_progress.read_percent, EXCLUDED.read_percent),
+                    latest_read_percent = CASE WHEN EXCLUDED.last_read_at >= user_lesson_progress.last_read_at
+                        THEN EXCLUDED.latest_read_percent ELSE user_lesson_progress.latest_read_percent END,
+                    active_heading      = CASE WHEN EXCLUDED.last_read_at >= user_lesson_progress.last_read_at
+                        AND EXCLUDED.active_heading <> '' THEN EXCLUDED.active_heading ELSE user_lesson_progress.active_heading END,
+                    stay_seconds        = user_lesson_progress.stay_seconds + ?,
+                    is_completed        = user_lesson_progress.is_completed OR EXCLUDED.is_completed,
+                    last_read_at        = GREATEST(user_lesson_progress.last_read_at, EXCLUDED.last_read_at)
                 """,
-                userId, courseId, lessonId, readPercent, activeHeading, deltaSeconds, readPercent >= 90, deltaSeconds
+                userId, courseId, lessonId, readPercent, readPercent, activeHeading, deltaSeconds, readPercent >= 90, eventTime, deltaSeconds
         );
     }
 }

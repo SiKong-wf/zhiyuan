@@ -1,11 +1,12 @@
 import json
 import re
 from typing import Any, Dict, List
-from openai import AsyncOpenAI
-
 from app.core.config import settings
 from app.core.db import get_pg_conn
+from app.rag.llm import build_truncation_notice, get_deepseek_async_client
 from app.rag.retriever import load_learner_context
+
+QUIZ_MAX_CHARS = 3200
 
 
 async def generate_lesson_quiz(user_id: int, course_id: int, lesson_id: int) -> Dict[str, Any]:
@@ -30,12 +31,14 @@ async def generate_lesson_quiz(user_id: int, course_id: int, lesson_id: int) -> 
             if not can_access:
                 raise PermissionError("当前账号尚未购买该付费专栏，无法生成本节随堂自测")
 
+    markdown = lesson["markdown_content"] or ""
+    truncation = build_truncation_notice(markdown, QUIZ_MAX_CHARS, scene_label="出题")
     prompt = f"""你是「知源」课程的出题专家。请严格基于以下小节讲义，生成 3 道高质量随堂测验题（2 道单选题 + 1 道实战简答题），帮助学员检验掌握度。
 
 课程：《{lesson['course_title']}》
 小节：{lesson['title']}
 讲义正文：
-{lesson['markdown_content'][:3200]}
+{markdown[:QUIZ_MAX_CHARS]}
 
 必须只输出严格 JSON 数组，不要输出任何额外解释或 markdown 代码块标记，格式如下：
 [
@@ -68,26 +71,35 @@ async def generate_lesson_quiz(user_id: int, course_id: int, lesson_id: int) -> 
   }}
 ]"""
 
-    client = AsyncOpenAI(
-        api_key=settings.deepseek_api_key,
-        base_url=settings.deepseek_base_url,
-        timeout=30.0,
-    )
+    client = get_deepseek_async_client()
     resp = await client.chat.completions.create(
         model=settings.deepseek_model,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.35,
+        timeout=30.0,
     )
     raw = (resp.choices[0].message.content or "").strip()
     m = re.search(r"\[[\s\S]*\]", raw)
     if not m:
         raise RuntimeError("AI 出题返回格式异常，请重试")
     questions = json.loads(m.group(0))
+    usage_obj = getattr(resp, "usage", None)
+    prompt_tokens = int(getattr(usage_obj, "prompt_tokens", 0) or 0) if usage_obj else 0
+    completion_tokens = int(getattr(usage_obj, "completion_tokens", 0) or 0) if usage_obj else 0
     return {
         "courseId": course_id,
         "lessonId": lesson_id,
         "lessonTitle": lesson["title"],
         "questions": questions,
+        "truncated": bool(truncation),
+        "originalChars": len(markdown),
+        "usedChars": min(len(markdown), QUIZ_MAX_CHARS),
+        "truncationNotice": truncation["message"] if truncation else None,
+        "usage": {
+            "promptTokens": prompt_tokens,
+            "completionTokens": completion_tokens,
+            "usageMissing": usage_obj is None,
+        },
     }
 
 
@@ -95,6 +107,10 @@ async def grade_lesson_quiz(questions: List[Dict[str, Any]], user_answers: Dict[
     results = []
     score = 0
     total = len(questions)
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    any_llm_call = False
+    any_usage_missing = False
 
     short_items = []
     for q in questions:
@@ -109,6 +125,8 @@ async def grade_lesson_quiz(questions: List[Dict[str, Any]], user_answers: Dict[
             results.append(
                 {
                     "id": q["id"],
+                    "status": "GRADED",
+                    "pending": False,
                     "correct": is_correct,
                     "userAnswer": u_ans or "未作答",
                     "correctAnswer": q.get("answer", ""),
@@ -134,29 +152,48 @@ async def grade_lesson_quiz(questions: List[Dict[str, Any]], user_answers: Dict[
 
 只返回严格 JSON：{{"correct": true或false, "feedback": "不超过80字的点评与补充"}}"""
             try:
-                client = AsyncOpenAI(
-                    api_key=settings.deepseek_api_key,
-                    base_url=settings.deepseek_base_url,
-                    timeout=20.0,
-                )
+                any_llm_call = True
+                client = get_deepseek_async_client()
                 r = await client.chat.completions.create(
                     model=settings.deepseek_model,
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.1,
+                    timeout=20.0,
                 )
+                usage_obj = getattr(r, "usage", None)
+                if usage_obj is not None:
+                    total_prompt_tokens += int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+                    total_completion_tokens += int(getattr(usage_obj, "completion_tokens", 0) or 0)
+                else:
+                    any_usage_missing = True
                 raw = (r.choices[0].message.content or "").strip()
                 m = re.search(r"\{[\s\S]*\}", raw)
                 parsed = json.loads(m.group(0)) if m else {}
-                is_correct = bool(parsed.get("correct", False))
+                if not isinstance(parsed.get("correct"), bool):
+                    raise ValueError("Invalid grading response")
+                is_correct = parsed["correct"]
                 feedback = str(parsed.get("feedback") or q.get("explanation", ""))
             except Exception:
-                is_correct = len(u_ans) >= 12
-                feedback = q.get("explanation", "")
+                results.append(
+                    {
+                        "id": q["id"],
+                        "status": "PENDING_GRADING",
+                        "correct": None,
+                        "pending": True,
+                        "userAnswer": u_ans,
+                        "correctAnswer": "",
+                        "knowledgePoint": q.get("knowledgePoint", ""),
+                        "explanation": "暂时无法完成批改（超时或模型异常），作答已保留且不计入正确率与错题本，请点击重试批改。",
+                    }
+                )
+                continue
         if is_correct:
             score += 1
         results.append(
             {
                 "id": q["id"],
+                "status": "GRADED",
+                "pending": False,
                 "correct": is_correct,
                 "userAnswer": u_ans or "未作答",
                 "correctAnswer": q.get("answer", ""),
@@ -168,9 +205,18 @@ async def grade_lesson_quiz(questions: List[Dict[str, Any]], user_answers: Dict[
         )
 
     results.sort(key=lambda x: int(x["id"]))
+    pending = sum(1 for item in results if item.get("pending", False))
+    total -= pending
     return {
+        "status": "PARTIAL_PENDING" if pending > 0 else "GRADED",
+        "pendingCount": pending,
         "score": score,
         "total": total,
-        "accuracyPercent": round((score / total) * 100) if total else 0,
+        "accuracyPercent": round((score / total) * 100) if total else None,
         "results": results,
+        "usage": {
+            "promptTokens": total_prompt_tokens,
+            "completionTokens": total_completion_tokens,
+            "usageMissing": any_llm_call and any_usage_missing,
+        },
     }

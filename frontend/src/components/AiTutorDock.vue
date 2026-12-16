@@ -21,6 +21,9 @@ import {
 } from 'lucide-vue-next';
 import {
   api,
+  getAuthHeaders,
+  type ChatMode,
+  type ChatAction,
   type SourceCitation,
   type RagTrace,
   type ConversationSummary,
@@ -44,6 +47,16 @@ export interface ChatMessage {
     retrievalMs?: number;
     ttftMs?: number;
     snapshotSource?: string;
+    channel?: string;
+    cacheHit?: boolean;
+    promptCacheHitTokens?: number;
+    truncationNotice?: string | null;
+  };
+  streamStatus?: 'completed' | 'interrupted' | 'failed' | 'cancelled';
+  retryPayload?: {
+    query: string;
+    mode: ChatMode;
+    action: ChatAction;
   };
   streaming?: boolean;
 }
@@ -69,11 +82,64 @@ const emit = defineEmits<{
   (e: 'unlock-current-course'): void;
 }>();
 
-const QUICK_PROMPTS = [
-  '用通俗语言总结本节的核心要点',
-  '这里的延迟队列宕机怎么兜底？',
-  '我之前记录过关于 Redisson 续期的错题吗？',
+interface QuickPromptItem {
+  label: string;
+  tag: string;
+  query: string;
+  mode: ChatMode;
+  action: ChatAction;
+}
+
+const QUICK_PROMPTS: QuickPromptItem[] = [
+  {
+    label: '一键总结本节核心要点与高频考点',
+    tag: 'L0 直通',
+    query: '请总结本节的核心要点与高频考点',
+    mode: 'LESSON_SUMMARY',
+    action: 'SUMMARY',
+  },
+  {
+    label: '结合本节内容，面试官最常怎么追问？',
+    tag: '面试答法',
+    query: '结合本节内容，面试官最常怎么追问？该怎么结构化回答？',
+    mode: 'FREE_CHAT',
+    action: 'INTERVIEW_QA',
+  },
+  {
+    label: '我之前在本课程记录过哪些相关错题或笔记？',
+    tag: '学情联动',
+    query: '我之前在本课程记录过哪些相关的笔记或易错点？',
+    mode: 'FREE_CHAT',
+    action: 'GENERAL',
+  },
 ];
+
+const SELECTION_ACTIONS: { label: string; action: ChatAction; query: string }[] = [
+  {
+    label: '通俗解释',
+    action: 'EXPLAIN_SIMPLE',
+    query: '请用通俗易懂的语言结合类比解释这段内容',
+  },
+  {
+    label: '逐行讲代码',
+    action: 'CODE_EXPLAIN',
+    query: '请逐行拆解这段代码或机制，并指出常见坑点',
+  },
+  {
+    label: '面试怎么答',
+    action: 'INTERVIEW_QA',
+    query: '结合这段内容，面试官可能会怎么追问？应该如何结构化回答？',
+  },
+];
+
+const CHANNEL_LABELS: Record<string, string> = {
+  L0_CACHE: 'L0 缓存直通',
+  L0_DIRECT: 'L0 本节直通',
+  L1_SELECTION: 'L1 划词轻量',
+  L2_RAG: 'L2 混合检索',
+};
+
+const formatChannelLabel = (channel?: string) => (channel ? CHANNEL_LABELS[channel] || channel : '');
 
 const messages = ref<ChatMessage[]>([]);
 const conversations = ref<ConversationSummary[]>([]);
@@ -157,11 +223,16 @@ const startNewChat = () => {
   showHistory.value = false;
 };
 
-const sendMessage = async (overrideText?: string) => {
+const sendMessage = async (
+  overrideText?: string,
+  options?: { mode?: ChatMode; action?: ChatAction }
+) => {
   const query = (overrideText ?? input.value).trim();
   if (!query || loading.value) return;
 
-  const attachedSelection = props.selectedText.trim();
+  const mode: ChatMode = options?.mode ?? 'FREE_CHAT';
+  const action: ChatAction = options?.action ?? 'AUTO';
+  const attachedSelection = mode === 'LESSON_SUMMARY' ? '' : props.selectedText.trim();
   if (!overrideText) input.value = '';
   if (attachedSelection) emit('clear-selected-text');
 
@@ -176,6 +247,7 @@ const sendMessage = async (overrideText?: string) => {
     role: 'assistant',
     content: '',
     traceExpanded: false,
+    retryPayload: { query, mode, action },
     streaming: true,
   };
 
@@ -187,11 +259,12 @@ const sendMessage = async (overrideText?: string) => {
   try {
     const response = await fetch('/ai/tutor/chat/stream', {
       method: 'POST',
-      headers: {
+      headers: getAuthHeaders({
         'Content-Type': 'application/json',
-        'X-User-Id': String(props.userId),
-      },
+      }),
       body: JSON.stringify({
+        mode,
+        action,
         query,
         conversationId: activeConvId.value,
         courseId: props.courseId,
@@ -199,6 +272,13 @@ const sendMessage = async (overrideText?: string) => {
         selectedText: attachedSelection || undefined,
       }),
     });
+
+    if (response.status === 401) {
+      target.refused = true;
+      target.content = '身份令牌已失效，请刷新页面后重新登录。';
+      target.streaming = false;
+      return;
+    }
 
     if (response.status === 429) {
       const errObj = await response.json().catch(() => ({ detail: '触发限流保护，请稍后再试' }));
@@ -242,6 +322,9 @@ const sendMessage = async (overrideText?: string) => {
             ...target.meta,
             retrievalMs: payload.retrievalMs,
             snapshotSource: payload.snapshotSource,
+            channel: payload.channel,
+            cacheHit: payload.cacheHit,
+            truncationNotice: payload.truncationNotice ?? null,
           };
         } else if (eventType === 'trace') {
           target.trace = payload.trace;
@@ -255,15 +338,23 @@ const sendMessage = async (overrideText?: string) => {
           target.content = payload.message;
           target.streaming = false;
         } else if (eventType === 'error') {
+          target.streamStatus = payload.status === 'interrupted' ? 'interrupted' : 'failed';
           target.content += `\n\n> ${payload.message}`;
           target.streaming = false;
         } else if (eventType === 'done') {
+          target.streamStatus = 'completed';
           target.streaming = false;
           target.meta = {
             ...target.meta,
             retrievalMs: payload.retrievalMs,
             ttftMs: payload.ttftMs,
+            channel: payload.channel ?? target.meta?.channel,
+            cacheHit: payload.cacheHit ?? target.meta?.cacheHit,
+            promptCacheHitTokens: payload.promptCacheHitTokens ?? 0,
           };
+          if (target.trace && payload.promptCacheHitTokens != null) {
+            target.trace.promptCacheHitTokens = payload.promptCacheHitTokens;
+          }
           loadMeta();
         }
         scrollToBottom();
@@ -312,6 +403,21 @@ const onKeydown = (e: KeyboardEvent) => {
         </div>
 
         <div class="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            :disabled="loading"
+            @click="
+              sendMessage('请总结本节的核心要点与高频考点', {
+                mode: 'LESSON_SUMMARY',
+                action: 'SUMMARY',
+              })
+            "
+            title="L0 极速通道：一键总结本节核心要点"
+            class="h-7 px-2 rounded-md border border-vermilion/30 bg-vermilion-soft/70 hover:bg-vermilion hover:text-white disabled:opacity-40 text-vermilion-ink text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer"
+          >
+            <Zap class="w-3 h-3" aria-hidden="true" />
+            总结本节
+          </button>
           <button
             type="button"
             @click="showHistory = !showHistory"
@@ -437,17 +543,24 @@ const onKeydown = (e: KeyboardEvent) => {
             快捷试问
           </div>
           <button
-            v-for="(q, idx) in QUICK_PROMPTS"
-            :key="q"
+            v-for="(item, idx) in QUICK_PROMPTS"
+            :key="item.label"
             type="button"
-            @click="sendMessage(q)"
+            @click="sendMessage(item.query, { mode: item.mode, action: item.action })"
             class="w-full text-left px-3.5 py-2.5 rounded-lg border border-line bg-surface hover:border-vermilion text-xs text-ink-2 hover:text-ink transition-colors flex items-center justify-between gap-2.5 cursor-pointer group"
           >
             <span class="flex items-start gap-2.5 min-w-0">
               <span class="font-mono text-[10px] text-vermilion/80 mt-0.5 tabular-nums">
                 {{ String(idx + 1).padStart(2, '0') }}
               </span>
-              <span class="leading-relaxed">{{ q }}</span>
+              <span class="min-w-0">
+                <span class="leading-relaxed block">{{ item.label }}</span>
+                <span
+                  class="inline-block mt-1 px-1.5 py-px rounded-[3px] bg-paper-2 border border-line text-[9.5px] font-mono text-ink-3"
+                >
+                  {{ item.tag }}
+                </span>
+              </span>
             </span>
             <ArrowUpRight
               class="w-3.5 h-3.5 text-ink-3 group-hover:text-vermilion transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 shrink-0"
@@ -527,17 +640,57 @@ const onKeydown = (e: KeyboardEvent) => {
                 正在双路检索并扩展邻居窗口上下文…
               </div>
 
+              <div
+                v-if="msg.meta?.truncationNotice"
+                class="mt-2.5 px-2.5 py-1.5 rounded border border-ochre/35 bg-ochre-soft/50 text-[10.5px] text-ink-2 leading-relaxed"
+              >
+                {{ msg.meta.truncationNotice }}
+              </div>
+
+              <div
+                v-if="!msg.streaming && (msg.streamStatus === 'interrupted' || msg.streamStatus === 'failed') && msg.retryPayload"
+                class="mt-2.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-crimson/30 bg-crimson-soft/60 text-[11px] text-crimson"
+              >
+                <span>{{ msg.streamStatus === 'interrupted' ? '生成中途中断（未缓存残片）' : '本次生成失败' }}</span>
+                <button
+                  type="button"
+                  :disabled="loading"
+                  @click="sendMessage(msg.retryPayload!.query, { mode: msg.retryPayload!.mode, action: msg.retryPayload!.action })"
+                  class="px-2 py-0.5 rounded bg-ink text-paper hover:bg-vermilion hover:text-white text-[10.5px] font-medium cursor-pointer transition-colors"
+                >
+                  重试生成
+                </button>
+              </div>
+
               <!-- 性能遥测与链路透视开关 -->
               <div
                 v-if="!msg.streaming && msg.meta"
                 class="mt-3 pt-2 border-t border-line flex items-center justify-between gap-2 text-[10.5px] text-ink-3"
               >
-                <div class="flex items-center gap-2.5 font-mono tabular-nums">
+                <div class="flex items-center gap-2 font-mono tabular-nums flex-wrap">
+                  <span
+                    v-if="msg.meta.channel"
+                    :class="[
+                      'px-1.5 py-px rounded-[3px] font-sans text-[9.5px] font-medium',
+                      msg.meta.cacheHit
+                        ? 'bg-celadon-soft text-celadon'
+                        : 'bg-paper-2 border border-line text-ink-2',
+                    ]"
+                  >
+                    {{ formatChannelLabel(msg.meta.channel) }}
+                  </span>
                   <span class="inline-flex items-center gap-1">
                     <Zap class="w-3 h-3 text-vermilion" aria-hidden="true" />
                     {{ msg.meta.retrievalMs ?? 0 }}ms
                   </span>
                   <span v-if="msg.meta.ttftMs">首字 {{ msg.meta.ttftMs }}ms</span>
+                  <span
+                    v-if="msg.meta.promptCacheHitTokens && msg.meta.promptCacheHitTokens > 0"
+                    class="text-celadon"
+                    title="DeepSeek 前缀缓存命中 Token 数"
+                  >
+                    缓存 {{ msg.meta.promptCacheHitTokens }}tok
+                  </span>
                 </div>
                 <button
                   v-if="msg.trace"
@@ -560,11 +713,11 @@ const onKeydown = (e: KeyboardEvent) => {
               class="rounded-lg border border-mineral/30 bg-surface p-3 text-[11px] space-y-2.5"
             >
               <div class="flex items-center justify-between gap-2 pb-2 border-b border-line">
-                <span class="font-semibold text-mineral inline-flex items-center gap-1.5">
-                  <Layers class="w-3.5 h-3.5" aria-hidden="true" />
+                <span class="font-semibold text-mineral inline-flex items-center gap-1.5 min-w-0">
+                  <Layers class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   检索链路透视
-                  <span class="font-mono text-[10px] font-normal text-ink-3">
-                    ({{ msg.trace.intent || 'CONCEPT_QA' }})
+                  <span class="font-mono text-[10px] font-normal text-ink-3 truncate">
+                    ({{ msg.trace.intent || 'GENERAL' }} · {{ msg.trace.intentSource || 'auto' }})
                   </span>
                 </span>
                 <span class="font-mono text-[10px] text-ink-3 tabular-nums">
@@ -666,7 +819,7 @@ const onKeydown = (e: KeyboardEvent) => {
                         v-else-if="src.boosted"
                         class="px-1.5 py-px rounded-[3px] text-[10px] font-medium bg-vermilion-soft text-vermilion-ink"
                       >
-                        本节提权
+                        {{ src.boostReason === 'course' ? '同课提权' : '本节提权' }}
                       </span>
                       <ArrowUpRight
                         class="w-3.5 h-3.5 text-ink-3 group-hover:text-vermilion transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
@@ -690,24 +843,43 @@ const onKeydown = (e: KeyboardEvent) => {
     <div class="p-3 border-t border-line bg-surface space-y-2 shrink-0">
       <div
         v-if="selectedText"
-        class="px-3 py-2 rounded-md border-l-2 border-l-vermilion border border-line bg-vermilion-soft/50 flex items-start justify-between gap-2"
+        class="px-3 py-2 rounded-md border-l-2 border-l-vermilion border border-line bg-vermilion-soft/50 space-y-2"
       >
-        <div class="min-w-0">
-          <div class="text-[10px] font-semibold text-vermilion-ink uppercase tracking-[0.08em]">
-            已摘录讲义片段
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-[10px] font-semibold text-vermilion-ink uppercase tracking-[0.08em]">
+              已摘录讲义片段 · L1 划词直通
+            </div>
+            <div class="text-xs text-ink line-clamp-2 mt-0.5 leading-relaxed">
+              {{ selectedText }}
+            </div>
           </div>
-          <div class="text-xs text-ink line-clamp-2 mt-0.5 leading-relaxed">
-            {{ selectedText }}
-          </div>
+          <button
+            type="button"
+            @click="emit('clear-selected-text')"
+            aria-label="移除摘录片段"
+            class="p-0.5 text-ink-3 hover:text-vermilion transition-colors cursor-pointer"
+          >
+            <X class="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
         </div>
-        <button
-          type="button"
-          @click="emit('clear-selected-text')"
-          aria-label="移除摘录片段"
-          class="p-0.5 text-ink-3 hover:text-vermilion transition-colors cursor-pointer"
-        >
-          <X class="w-3.5 h-3.5" aria-hidden="true" />
-        </button>
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <button
+            v-for="act in SELECTION_ACTIONS"
+            :key="act.action"
+            type="button"
+            :disabled="loading"
+            @click="
+              sendMessage(act.query, {
+                mode: 'SELECTION_ACTION',
+                action: act.action,
+              })
+            "
+            class="h-6 px-2.5 rounded-full border border-vermilion/30 bg-surface hover:bg-vermilion hover:text-white hover:border-vermilion disabled:opacity-40 text-[11px] font-medium text-vermilion-ink transition-colors cursor-pointer"
+          >
+            {{ act.label }}
+          </button>
+        </div>
       </div>
 
       <div

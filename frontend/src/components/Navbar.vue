@@ -9,15 +9,15 @@ import {
   Check,
   ShieldCheck,
   Lock,
+  LogOut,
   UserCheck,
 } from 'lucide-vue-next';
-import type { DemoUser, CourseSummary } from '../api/client';
+import type { AuthUserProfile, CourseSummary } from '../api/client';
 
 const props = defineProps<{
   activeTab: 'courses' | 'reader' | 'admin';
   darkMode: boolean;
-  demoUsers: DemoUser[];
-  currentUserId: number;
+  currentUser: AuthUserProfile;
   courses: CourseSummary[];
   breadcrumb?: { courseTitle: string; lessonTitle: string };
 }>();
@@ -25,7 +25,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'navigate', tab: 'courses' | 'admin'): void;
   (e: 'toggle-dark'): void;
-  (e: 'select-user', userId: number): void;
+  (e: 'logout'): void;
   (e: 'toggle-purchase', courseId: number, purchased: boolean): void;
 }>();
 
@@ -33,9 +33,7 @@ const menuOpen = ref(false);
 const menuRef = ref<HTMLElement | null>(null);
 const triggerRef = ref<HTMLButtonElement | null>(null);
 
-const currentUser = computed(
-  () => props.demoUsers.find((u) => u.userId === props.currentUserId) || props.demoUsers[0]
-);
+const isAdmin = computed(() => props.currentUser.role === 'ADMIN');
 const paidCourses = computed(() => props.courses.filter((c) => !c.isFree));
 
 const closeMenu = (restoreFocus = false) => {
@@ -107,6 +105,7 @@ onUnmounted(() => {
             课程广场
           </button>
           <button
+            v-if="isAdmin"
             type="button"
             @click="emit('navigate', 'admin')"
             :aria-current="activeTab === 'admin' ? 'page' : undefined"
@@ -139,7 +138,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 右：读者证身份切换 + 浅深切换 -->
+      <!-- 右：当前登录账号菜单 + 浅深切换 -->
       <div class="flex items-center gap-2.5 shrink-0">
         <div class="relative" ref="menuRef">
           <button
@@ -154,12 +153,19 @@ onUnmounted(() => {
               aria-hidden="true"
               class="w-6 h-6 rounded-full bg-vermilion text-white font-serif text-xs font-bold flex items-center justify-center"
             >
-              {{ currentUser?.name?.slice(0, 1) || '学' }}
+              {{ currentUser.displayName?.slice(0, 1) || currentUser.username.slice(0, 1).toUpperCase() }}
             </span>
             <span class="hidden sm:flex items-center gap-2 text-xs">
-              <span class="font-medium text-ink">{{ currentUser?.name || '演示学员' }}</span>
-              <span class="px-1.5 py-0.5 rounded-[4px] border border-line text-[11px] text-ink-3">
-                {{ currentUser?.roleLabel || '已购学员' }}
+              <span class="font-medium text-ink">{{ currentUser.displayName || currentUser.username }}</span>
+              <span
+                :class="[
+                  'px-1.5 py-0.5 rounded-[4px] border text-[11px]',
+                  isAdmin
+                    ? 'border-vermilion/40 bg-vermilion-soft text-vermilion-ink'
+                    : 'border-line text-ink-3',
+                ]"
+              >
+                {{ isAdmin ? '管理员' : '学员' }}
               </span>
             </span>
             <ChevronDown
@@ -174,53 +180,23 @@ onUnmounted(() => {
           <div
             v-if="menuOpen"
             role="dialog"
-            aria-label="切换演示身份"
+            aria-label="账号与权限菜单"
             class="animate-modal-in absolute right-0 mt-2 w-[320px] max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-surface shadow-[0_18px_50px_-18px_rgba(28,26,22,0.35)] p-3 z-50"
           >
             <div class="px-2 pt-1 pb-3 border-b border-line">
-              <div class="text-xs font-semibold text-ink flex items-center gap-1.5">
-                <UserCheck class="w-3.5 h-3.5 text-vermilion" aria-hidden="true" />
-                读者证 · 切换演示身份
+              <div class="text-xs font-semibold text-ink flex items-center justify-between gap-2">
+                <span class="flex items-center gap-1.5">
+                  <UserCheck class="w-3.5 h-3.5 text-vermilion" aria-hidden="true" />
+                  {{ currentUser.displayName }}
+                </span>
+                <span class="text-[11px] font-mono text-ink-3">@{{ currentUser.username }}</span>
               </div>
               <p class="text-[11px] leading-relaxed text-ink-3 mt-1">
-                不同身份的已购课程与私有笔记严格隔离，AI 助教仅在数据库层召回已授权内容。
+                已通过 JWT 令牌完成身份校验（角色：{{ currentUser.role }}）。已购课程与私有笔记在数据库层硬隔离。
               </p>
             </div>
 
-            <div class="py-2 space-y-0.5">
-              <button
-                v-for="u in demoUsers"
-                :key="u.userId"
-                type="button"
-                @click="
-                  emit('select-user', u.userId);
-                  closeMenu(true);
-                "
-                :class="[
-                  'w-full text-left px-2.5 py-2 rounded-lg flex items-center justify-between gap-3 transition-colors cursor-pointer',
-                  u.userId === currentUserId
-                    ? 'bg-vermilion-soft text-ink'
-                    : 'hover:bg-paper-2 text-ink-2',
-                ]"
-              >
-                <div class="min-w-0">
-                  <div class="text-xs font-semibold text-ink flex items-center gap-1.5">
-                    <span>{{ u.name }}</span>
-                    <span class="text-[10px] font-normal text-ink-3">{{ u.roleLabel }}</span>
-                  </div>
-                  <div class="text-[11px] text-ink-3 mt-0.5 line-clamp-2">
-                    {{ u.description }}
-                  </div>
-                </div>
-                <Check
-                  v-if="u.userId === currentUserId"
-                  class="w-4 h-4 text-vermilion shrink-0"
-                  aria-hidden="true"
-                />
-              </button>
-            </div>
-
-            <div v-if="paidCourses.length > 0" class="pt-2.5 border-t border-line">
+            <div v-if="paidCourses.length > 0" class="py-2.5 border-b border-line">
               <div class="px-2 mb-1.5 text-[11px] font-semibold text-ink-3 flex items-center gap-1.5">
                 <ShieldCheck class="w-3.5 h-3.5 text-celadon" aria-hidden="true" />
                 当前账号付费课权限
@@ -248,6 +224,20 @@ onUnmounted(() => {
                   </button>
                 </div>
               </div>
+            </div>
+
+            <div class="pt-2">
+              <button
+                type="button"
+                @click="
+                  closeMenu(false);
+                  emit('logout');
+                "
+                class="w-full px-2.5 py-2 rounded-lg text-xs font-medium text-vermilion-ink hover:bg-vermilion-soft flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <LogOut class="w-3.5 h-3.5" aria-hidden="true" />
+                退出登录（注销 JWT 令牌）
+              </button>
             </div>
           </div>
         </div>

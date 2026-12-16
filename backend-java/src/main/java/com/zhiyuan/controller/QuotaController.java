@@ -1,6 +1,8 @@
 package com.zhiyuan.controller;
 
+import com.zhiyuan.security.AuthenticatedUser;
 import com.zhiyuan.service.RateLimitQuotaService;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
@@ -16,16 +18,12 @@ public class QuotaController {
     }
 
     @GetMapping("/quota/me")
-    public Map<String, Object> myQuota(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId
-    ) {
-        return quotaService.getQuotaSummary(userId);
+    public Map<String, Object> myQuota(@AuthenticationPrincipal AuthenticatedUser user) {
+        return quotaService.getQuotaSummary(user.userId());
     }
 
     @PostMapping("/internal/ratelimit/check")
-    public Map<String, Object> checkRateLimit(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId
-    ) {
-        return quotaService.checkAndAcquireAiQuota(userId);
+    public Map<String, Object> checkRateLimit(@AuthenticationPrincipal AuthenticatedUser user) {
+        return quotaService.checkAndAcquireAiQuota(user.userId());
     }
 }

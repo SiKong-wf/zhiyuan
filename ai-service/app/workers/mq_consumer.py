@@ -5,8 +5,10 @@ import time
 import pika
 
 from app.core.config import settings
-from app.core.db import get_pg_conn
+from app.core.tracing import TRACE_HEADER_NAME, sanitize_or_generate_trace_id, trace_id_var
 from app.rag.ingest import (
+    delivery,
+    record_delivery_failure,
     delete_lesson_chunks,
     delete_user_note_chunks,
     import_book,
@@ -77,66 +79,62 @@ class RagMqConsumer:
                 logger.info("RabbitMQ v2 DLX consumer connected to queue=%s", settings.rabbit_queue)
 
                 def callback(channel, method, properties, body):
+                    payload = {}
+                    trace_token = None
                     try:
                         payload = json.loads(body.decode("utf-8"))
+                        headers = getattr(properties, "headers", None) or {}
+                        raw_trace = headers.get(TRACE_HEADER_NAME) or payload.get("traceId")
+                        if isinstance(raw_trace, bytes):
+                            raw_trace = raw_trace.decode("utf-8", errors="ignore")
+                        trace_token = trace_id_var.set(sanitize_or_generate_trace_id(raw_trace))
+
                         event_name = payload.get("event", method.routing_key)
                         msg_id = payload.get("msgId")
 
-                        # Enterprise consumer-side strict idempotency check via mq_consumed_log
-                        if msg_id:
-                            with get_pg_conn() as pg_conn:
-                                with pg_conn.cursor() as cur:
-                                    cur.execute("SELECT 1 FROM mq_consumed_log WHERE msg_id = %s", (msg_id,))
-                                    if cur.fetchone():
-                                        logger.info("MQ duplicate skipped idempotently msgId=%s event=%s", msg_id, event_name)
-                                        channel.basic_ack(delivery_tag=method.delivery_tag)
-                                        return
-
-                        if event_name == "course.doc.deleted":
-                            res = delete_lesson_chunks(int(payload["lessonId"]))
-                        elif event_name == "course.book.import":
-                            res = import_book(
-                                course_id=int(payload["courseId"]),
-                                job_id=int(payload["jobId"]),
-                                file_path=str(payload["filePath"]),
-                                import_mode=str(payload.get("importMode", "APPEND")),
-                                free_first_lesson=bool(payload.get("freeFirstLesson", True)),
-                            )
-                        elif event_name == "course.doc.updated":
-                            res = sync_lesson(
-                                lesson_id=int(payload["lessonId"]),
-                                force=bool(payload.get("force", False)),
-                                job_id=int(payload["jobId"]) if payload.get("jobId") else None,
-                                parent_job_id=int(payload["parentJobId"]) if payload.get("parentJobId") else None,
-                            )
-                        elif event_name == "user.note.updated":
-                            res = sync_user_note(int(payload["noteId"]))
-                        elif event_name == "user.note.deleted":
-                            res = delete_user_note_chunks(int(payload["noteId"]))
-                        else:
-                            res = {"status": "ignored"}
-
-                        if msg_id:
-                            try:
-                                with get_pg_conn() as pg_conn:
-                                    with pg_conn.cursor() as cur:
-                                        cur.execute(
-                                            """
-                                            INSERT INTO mq_consumed_log (msg_id, event_type)
-                                            VALUES (%s, %s)
-                                            ON CONFLICT (msg_id) DO NOTHING
-                                            """,
-                                            (msg_id, event_name),
-                                        )
-                                        pg_conn.commit()
-                            except Exception as log_exc:
-                                logger.warning("Failed writing mq_consumed_log msgId=%s: %s", msg_id, log_exc)
+                        if not msg_id and payload.get("jobId"):
+                            msg_id = f"legacy:{event_name}:{payload['jobId']}"
+                        if not msg_id:
+                            raise ValueError("Missing message id")
+                        with delivery(msg_id, event_name) as claimed:
+                            if not claimed:
+                                res = {"status": "duplicate"}
+                            else:
+                                if event_name == "course.doc.deleted":
+                                    res = delete_lesson_chunks(int(payload["lessonId"]))
+                                elif event_name == "course.book.import":
+                                    res = import_book(
+                                        course_id=int(payload["courseId"]),
+                                        job_id=int(payload["jobId"]),
+                                        file_path=str(payload["filePath"]),
+                                        import_mode=str(payload.get("importMode", "APPEND")),
+                                        free_first_lesson=bool(payload.get("freeFirstLesson", True)),
+                                    )
+                                elif event_name == "course.doc.updated":
+                                    res = sync_lesson(
+                                        lesson_id=int(payload["lessonId"]),
+                                        force=bool(payload.get("force", False)),
+                                        job_id=int(payload["jobId"]) if payload.get("jobId") else None,
+                                        parent_job_id=int(payload["parentJobId"]) if payload.get("parentJobId") else None,
+                                    )
+                                elif event_name == "user.note.updated":
+                                    res = sync_user_note(int(payload["noteId"]))
+                                elif event_name == "user.note.deleted":
+                                    res = delete_user_note_chunks(int(payload["noteId"]))
+                                else:
+                                    raise ValueError("Unknown event")
 
                         logger.info("MQ handled %s -> %s", event_name, res.get("status"))
-                        channel.basic_ack(delivery_tag=method.delivery_tag)
                     except Exception as exc:
+                        if isinstance(payload, dict):
+                            record_delivery_failure(payload, exc)
                         logger.exception("MQ message failed, routing to DLQ: %s", exc)
                         channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+                    else:
+                        channel.basic_ack(delivery_tag=method.delivery_tag)
+                    finally:
+                        if trace_token is not None:
+                            trace_id_var.reset(trace_token)
 
                 ch.basic_consume(queue=settings.rabbit_queue, on_message_callback=callback)
                 while not self._stop_event.is_set():

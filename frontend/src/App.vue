@@ -1,7 +1,16 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue';
-import { api, type CourseSummary, type DemoUser, type ProgressSnapshot } from './api/client';
+import { onMounted, ref, watch } from 'vue';
+import {
+  api,
+  clearAuthTokens,
+  getAccessToken,
+  setUnauthorizedHandler,
+  type AuthUserProfile,
+  type CourseSummary,
+  type ProgressSnapshot,
+} from './api/client';
 import Navbar from './components/Navbar.vue';
+import LoginPage from './pages/LoginPage.vue';
 import CoursesPage from './pages/CoursesPage.vue';
 import ReaderWorkspacePage from './pages/ReaderWorkspacePage.vue';
 import AdminPage from './pages/AdminPage.vue';
@@ -13,8 +22,8 @@ type ViewState =
 
 const darkMode = ref(document.documentElement.classList.contains('dark'));
 const view = ref<ViewState>({ type: 'courses' });
-const currentUserId = ref<number>(1001);
-const demoUsers = ref<DemoUser[]>([]);
+const currentUser = ref<AuthUserProfile | null>(null);
+const checkingAuth = ref(true);
 const courses = ref<CourseSummary[]>([]);
 const currentProgress = ref<ProgressSnapshot | null>(null);
 const loadingInitial = ref(true);
@@ -41,16 +50,29 @@ watch(
   { immediate: true }
 );
 
-const refreshUserState = async (uid: number) => {
+const resetSessionState = () => {
+  currentUser.value = null;
+  courses.value = [];
+  currentProgress.value = null;
+  view.value = { type: 'courses' };
+  breadcrumb.value = undefined;
+};
+
+setUnauthorizedHandler(() => {
+  resetSessionState();
+});
+
+const refreshUserState = async () => {
+  if (!currentUser.value) return;
   loadingInitial.value = courses.value.length === 0;
   loadError.value = null;
   try {
-    const [users, courseList, prog] = await Promise.all([
-      api.getDemoUsers(),
-      api.listCourses(uid),
-      api.getCurrentProgress(uid),
+    const [me, courseList, prog] = await Promise.all([
+      api.getMe(),
+      api.listCourses(),
+      api.getCurrentProgress(),
     ]);
-    demoUsers.value = users;
+    currentUser.value = me;
     courses.value = courseList;
     currentProgress.value = prog && prog.lessonId ? prog : null;
   } catch (e: any) {
@@ -61,17 +83,38 @@ const refreshUserState = async (uid: number) => {
   }
 };
 
-watch(
-  currentUserId,
-  (uid) => {
-    refreshUserState(uid);
-  },
-  { immediate: true }
-);
+onMounted(async () => {
+  const token = getAccessToken();
+  if (!token) {
+    checkingAuth.value = false;
+    return;
+  }
+  try {
+    currentUser.value = await api.getMe();
+    await refreshUserState();
+  } catch {
+    clearAuthTokens();
+    resetSessionState();
+  } finally {
+    checkingAuth.value = false;
+  }
+});
+
+const handleAuthenticated = async (user: AuthUserProfile) => {
+  currentUser.value = user;
+  view.value = { type: 'courses' };
+  await refreshUserState();
+};
+
+const handleLogout = async () => {
+  await api.logout();
+  resetSessionState();
+};
 
 const handleTogglePurchase = async (courseId: number, purchased: boolean) => {
-  await api.toggleDemoPurchase(currentUserId.value, courseId, purchased);
-  await refreshUserState(currentUserId.value);
+  if (!currentUser.value) return;
+  await api.toggleDemoPurchase(currentUser.value.userId, courseId, purchased);
+  await refreshUserState();
 };
 
 const handleOpenLesson = (courseId: number, lessonId: number, anchor?: string) => {
@@ -80,13 +123,28 @@ const handleOpenLesson = (courseId: number, lessonId: number, anchor?: string) =
 };
 
 const handleNavigate = (tab: 'courses' | 'admin') => {
+  if (tab === 'admin' && currentUser.value?.role !== 'ADMIN') {
+    view.value = { type: 'courses' };
+    return;
+  }
   view.value = { type: tab };
-  if (tab === 'courses') refreshUserState(currentUserId.value);
+  if (tab === 'courses') refreshUserState();
 };
 </script>
 
 <template>
-  <div class="min-h-dvh bg-paper text-ink transition-colors duration-200">
+  <div v-if="checkingAuth" class="min-h-dvh bg-paper text-ink flex items-center justify-center">
+    <div class="text-xs text-ink-3 tracking-wider">正在验证身份令牌…</div>
+  </div>
+
+  <LoginPage
+    v-else-if="!currentUser"
+    :dark-mode="darkMode"
+    @authenticated="handleAuthenticated"
+    @toggle-dark="darkMode = !darkMode"
+  />
+
+  <div v-else class="min-h-dvh bg-paper text-ink transition-colors duration-200">
     <a
       href="#main-content"
       class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-70 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-ink focus:text-paper focus:text-xs focus:font-medium"
@@ -97,13 +155,12 @@ const handleNavigate = (tab: 'courses' | 'admin') => {
     <Navbar
       :active-tab="view.type"
       :dark-mode="darkMode"
-      :demo-users="demoUsers"
-      :current-user-id="currentUserId"
+      :current-user="currentUser"
       :courses="courses"
       :breadcrumb="breadcrumb"
       @navigate="handleNavigate"
       @toggle-dark="darkMode = !darkMode"
-      @select-user="(uid) => (currentUserId = uid)"
+      @logout="handleLogout"
       @toggle-purchase="handleTogglePurchase"
     />
 
@@ -116,12 +173,12 @@ const handleNavigate = (tab: 'courses' | 'admin') => {
         :error="loadError"
         @open-lesson="handleOpenLesson"
         @toggle-purchase="handleTogglePurchase"
-        @retry="refreshUserState(currentUserId)"
+        @retry="refreshUserState()"
       />
 
       <ReaderWorkspacePage
         v-else-if="view.type === 'reader'"
-        :user-id="currentUserId"
+        :user-id="currentUser.userId"
         :course-id="view.courseId"
         :lesson-id="view.lessonId"
         :pending-anchor="pendingAnchor"
@@ -132,7 +189,7 @@ const handleNavigate = (tab: 'courses' | 'admin') => {
         @back-courses="handleNavigate('courses')"
       />
 
-      <AdminPage v-else />
+      <AdminPage v-else-if="currentUser.role === 'ADMIN'" />
     </div>
   </div>
 </template>

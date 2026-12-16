@@ -1,10 +1,12 @@
 package com.zhiyuan.entity;
 
 import jakarta.persistence.*;
+import org.hibernate.annotations.SQLRestriction;
 import java.time.OffsetDateTime;
 
 @Entity
 @Table(name = "courses")
+@SQLRestriction("deleted_at IS NULL")
 public class Course {
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

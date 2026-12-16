@@ -1,7 +1,11 @@
 package com.zhiyuan.controller;
 
+import com.zhiyuan.dto.NoteDtos.CreateNoteRequest;
 import com.zhiyuan.entity.UserStudyNote;
+import com.zhiyuan.security.AuthenticatedUser;
 import com.zhiyuan.service.StudyNoteService;
+import jakarta.validation.Valid;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
@@ -19,30 +23,32 @@ public class StudyNoteController {
 
     @GetMapping
     public List<UserStudyNote> listNotes(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId,
+            @AuthenticationPrincipal AuthenticatedUser user,
             @RequestParam(required = false) Long lessonId
     ) {
-        return noteService.listNotes(userId, lessonId);
+        return noteService.listNotes(user.userId(), lessonId);
     }
 
     @PostMapping
     public UserStudyNote createNote(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId,
-            @RequestBody Map<String, Object> body
+            @AuthenticationPrincipal AuthenticatedUser user,
+            @Valid @RequestBody CreateNoteRequest body
     ) {
-        Long courseId = Long.valueOf(String.valueOf(body.get("courseId")));
-        Long lessonId = Long.valueOf(String.valueOf(body.get("lessonId")));
-        String noteType = body.get("noteType") != null ? String.valueOf(body.get("noteType")) : "NOTE";
-        String title = body.get("title") != null ? String.valueOf(body.get("title")) : "学习笔记";
-        String content = body.get("content") != null ? String.valueOf(body.get("content")) : "";
-        return noteService.createNote(userId, courseId, lessonId, noteType, title, content);
+        return noteService.createNote(
+                user.userId(),
+                body.courseId(),
+                body.lessonId(),
+                body.noteType() != null ? body.noteType() : "NOTE",
+                body.title() != null ? body.title() : "学习笔记",
+                body.content()
+        );
     }
 
     @DeleteMapping("/{noteId}")
     public Map<String, Object> deleteNote(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId,
+            @AuthenticationPrincipal AuthenticatedUser user,
             @PathVariable Long noteId
     ) {
-        return noteService.deleteNote(userId, noteId);
+        return noteService.deleteNote(user.userId(), noteId);
     }
 }

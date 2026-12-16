@@ -16,6 +16,7 @@ backend-java/target/
 uploads/
 .env
 .env.*
+!.env.example
 .workbuddy/
 .idea/
 .vscode/

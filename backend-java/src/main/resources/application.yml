@@ -1,17 +1,20 @@
 server:
-  port: 8088
+  port: ${SERVER_PORT:8088}
+  shutdown: graceful
 
 spring:
   application:
     name: zhiyuan-backend
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
   servlet:
     multipart:
       max-file-size: 50MB
       max-request-size: 50MB
   datasource:
-    url: jdbc:postgresql://localhost:5433/zhiyuan_rag
-    username: zhiyuan
-    password: zhiyuan_password
+    url: ${DB_URL:jdbc:postgresql://localhost:5433/zhiyuan_rag}
+    username: ${DB_USER:zhiyuan_biz_rw}
+    password: ${DB_PASSWORD:zhiyuan_biz_pass}
     driver-class-name: org.postgresql.Driver
   jpa:
     hibernate:
@@ -22,17 +25,43 @@ spring:
         format_sql: false
   data:
     redis:
-      host: localhost
-      port: 6380
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
       timeout: 3s
+  task:
+    scheduling:
+      pool:
+        size: 2
   rabbitmq:
-    host: localhost
-    port: 5673
-    username: zhiyuan
-    password: zhiyuan_password
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
+    host: ${RABBIT_HOST:localhost}
+    port: ${RABBIT_PORT:5673}
+    username: ${RABBIT_USER:zhiyuan}
+    password: ${RABBIT_PASSWORD:zhiyuan_password}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level [traceId=%X{traceId:-none}] %logger{36} - %msg%n"
 
 zhiyuan:
-  upload-dir: ../uploads
+  upload-dir: ${ZHIYUAN_UPLOAD_DIR:../uploads}
+  security:
+    jwt-secret: ${JWT_SECRET:zhiyuan-dev-only-jwt-secret-change-me-in-production-32bytes!}
+    access-token-ttl-seconds: ${JWT_ACCESS_TTL_SECONDS:7200}
+    refresh-token-ttl-seconds: ${JWT_REFRESH_TTL_SECONDS:604800}
+    allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5178,http://127.0.0.1:5178,http://localhost:5173,http://127.0.0.1:5173}
   ai:
     rate-limit-per-minute: 20
     daily-token-limit: 60000

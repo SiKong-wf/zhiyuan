@@ -1,9 +1,19 @@
-export interface DemoUser {
+export interface AuthUserProfile {
   userId: number;
-  name: string;
-  roleLabel: string;
-  description: string;
+  username: string;
+  displayName: string;
+  role: 'USER' | 'ADMIN';
+  vipLevel: number;
+  dailyTokenLimit: number;
   purchasedCourseIds: number[];
+}
+
+export interface AuthTokenBundle {
+  accessToken: string;
+  refreshToken: string;
+  tokenType: string;
+  expiresIn: number;
+  user: AuthUserProfile;
 }
 
 export interface CourseSummary {
@@ -76,6 +86,7 @@ export interface SourceCitation {
   windowExpanded?: boolean;
   snippet: string;
   boosted: boolean;
+  boostReason?: 'lesson' | 'course' | 'note' | null;
 }
 
 export interface RagTraceCandidate {
@@ -95,13 +106,29 @@ export interface RagTraceCandidate {
   windowRange?: string | null;
 }
 
+export type ChatMode = 'LESSON_SUMMARY' | 'SELECTION_ACTION' | 'FREE_CHAT';
+
+export type ChatAction =
+  | 'SUMMARY'
+  | 'EXPLAIN_SIMPLE'
+  | 'CODE_EXPLAIN'
+  | 'INTERVIEW_QA'
+  | 'CHAPTER_REVIEW'
+  | 'CONCEPT_QA'
+  | 'GENERAL'
+  | 'AUTO';
+
 export interface RagTrace {
   mode: string;
+  channel?: 'L0_CACHE' | 'L0_DIRECT' | 'L1_SELECTION' | 'L2_RAG' | string;
+  cacheHit?: boolean;
+  promptCacheHitTokens?: number;
   originalQuery?: string;
   rewrittenQuery?: string;
   didRewrite?: boolean;
   rewriteMs?: number;
   intent?: string;
+  intentSource?: 'explicit_action' | 'llm_route' | 'heuristic' | string;
   historyTurns?: number;
   sqlPermissionFilter: string;
   tokenizedKeywords: string[];
@@ -148,19 +175,34 @@ export interface QuizQuestion {
   knowledgePoint: string;
 }
 
+export interface QuizGenerateResponse {
+  courseId?: number;
+  lessonId?: number;
+  lessonTitle: string;
+  questions: QuizQuestion[];
+  truncated?: boolean;
+  originalChars?: number;
+  usedChars?: number;
+  truncationNotice?: string | null;
+}
+
 export interface QuizGradeResult {
+  status?: 'GRADED' | 'PARTIAL_PENDING';
   score: number;
   total: number;
-  accuracyPercent: number;
+  pendingCount: number;
+  accuracyPercent: number | null;
   results: {
     id: number;
-    correct: boolean;
+    status?: 'GRADED' | 'PENDING_GRADING';
+    pending?: boolean;
+    correct: boolean | null;
     userAnswer: string;
     correctAnswer: string;
     explanation: string;
     knowledgePoint: string;
-    mistakeNoteTitle: string;
-    mistakeNoteContent: string;
+    mistakeNoteTitle?: string;
+    mistakeNoteContent?: string;
   }[];
 }
 
@@ -208,6 +250,19 @@ export interface EvalStrategyMetric {
   refusalAccuracy: number;
 }
 
+export interface GenerationJudgeSummary {
+  enabled: boolean;
+  status: string;
+  message?: string;
+  judgeModel?: string;
+  sampleCount?: number;
+  avgFaithfulness?: number;
+  avgAnswerRelevancy?: number;
+  avgCitationAccuracy?: number;
+  hallucinationRate?: number;
+  elapsedMs?: number;
+}
+
 export interface EvalReport {
   id: number;
   runName: string;
@@ -218,6 +273,7 @@ export interface EvalReport {
     strategies: EvalStrategyMetric[];
     totalElapsedMs: number;
     caseCount: number;
+    generationJudge?: GenerationJudgeSummary;
   };
   details: any[];
 }
@@ -254,35 +310,206 @@ export interface AdminLessonSummary {
   updatedAt: string;
 }
 
-async function req<T>(url: string, userId: number, init?: RequestInit): Promise<T> {
+const ACCESS_TOKEN_KEY = 'zhiyuan_access_token';
+const REFRESH_TOKEN_KEY = 'zhiyuan_refresh_token';
+
+let onUnauthorizedCallback: (() => void) | null = null;
+let inflightRefresh: Promise<boolean> | null = null;
+
+export function setUnauthorizedHandler(cb: () => void) {
+  onUnauthorizedCallback = cb;
+}
+
+export function getAccessToken(): string | null {
+  try {
+    return sessionStorage.getItem(ACCESS_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getRefreshToken(): string | null {
+  try {
+    return sessionStorage.getItem(REFRESH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthTokens(accessToken: string, refreshToken: string) {
+  try {
+    sessionStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
+    sessionStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+  } catch {
+    // ignore storage errors in private mode
+  }
+}
+
+export function clearAuthTokens() {
+  try {
+    sessionStorage.removeItem(ACCESS_TOKEN_KEY);
+    sessionStorage.removeItem(REFRESH_TOKEN_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function createTraceId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  }
+  return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 10)}`.slice(0, 16);
+}
+
+export function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Trace-Id': createTraceId(),
+    ...(extra || {}),
+  };
+  const token = getAccessToken();
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function tryRefreshTokens(): Promise<boolean> {
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) return false;
+
+  if (!inflightRefresh) {
+    inflightRefresh = (async () => {
+      try {
+        const res = await fetch('/api/auth/refresh', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Trace-Id': createTraceId(),
+          },
+          body: JSON.stringify({ refreshToken }),
+        });
+        if (!res.ok) {
+          clearAuthTokens();
+          return false;
+        }
+        const data: AuthTokenBundle = await res.json();
+        setAuthTokens(data.accessToken, data.refreshToken);
+        return true;
+      } catch {
+        clearAuthTokens();
+        return false;
+      } finally {
+        inflightRefresh = null;
+      }
+    })();
+  }
+  return inflightRefresh;
+}
+
+async function extractErrorMessage(res: Response): Promise<string> {
+  const raw = await res.text();
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed?.message) return String(parsed.message);
+    if (parsed?.detail) return String(parsed.detail);
+  } catch {
+    // non-json body
+  }
+  return raw || `HTTP ${res.status}`;
+}
+
+async function req<T>(url: string, init?: RequestInit, allowRefresh = true): Promise<T> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...getAuthHeaders(),
+    ...((init?.headers as Record<string, string>) || {}),
+  };
+
   const res = await fetch(url, {
     ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      'X-User-Id': String(userId),
-      ...(init?.headers || {}),
-    },
+    headers,
   });
+
+  if (res.status === 401 && allowRefresh && !url.startsWith('/api/auth/')) {
+    const refreshed = await tryRefreshTokens();
+    if (refreshed) {
+      return req<T>(url, init, false);
+    }
+    clearAuthTokens();
+    onUnauthorizedCallback?.();
+    throw new Error('登录状态已失效，请重新登录');
+  }
+
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    throw new Error(await extractErrorMessage(res));
   }
   return res.json();
 }
 
 export const api = {
-  getDemoUsers: () => req<DemoUser[]>('/api/demo/users', 1001),
-  listCourses: (userId: number) => req<CourseSummary[]>('/api/courses', userId),
-  getCourseDetail: (userId: number, courseId: number) =>
-    req<CourseDetail>(`/api/courses/${courseId}`, userId),
-  getLessonDetail: (userId: number, courseId: number, lessonId: number) =>
-    req<LessonDetail>(`/api/courses/${courseId}/lessons/${lessonId}`, userId),
-  toggleDemoPurchase: (userId: number, courseId: number, purchased: boolean) =>
-    req('/api/demo/purchase', userId, {
+  // Real JWT Authentication
+  login: async (username: string, password: string): Promise<AuthTokenBundle> => {
+    const data = await req<AuthTokenBundle>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+      false
+    );
+    setAuthTokens(data.accessToken, data.refreshToken);
+    return data;
+  },
+  register: async (
+    username: string,
+    password: string,
+    displayName?: string
+  ): Promise<AuthTokenBundle> => {
+    const data = await req<AuthTokenBundle>(
+      '/api/auth/register',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password, displayName }),
+      },
+      false
+    );
+    setAuthTokens(data.accessToken, data.refreshToken);
+    return data;
+  },
+  logout: async () => {
+    const refreshToken = getRefreshToken();
+    try {
+      await req(
+        '/api/auth/logout',
+        {
+          method: 'POST',
+          body: JSON.stringify({ refreshToken }),
+        },
+        false
+      );
+    } catch {
+      // ignore logout transport error
+    } finally {
+      clearAuthTokens();
+    }
+  },
+  getMe: () => req<AuthUserProfile>('/api/auth/me'),
+
+  // Courses & Entitlement
+  listCourses: (_userId?: number) => req<CourseSummary[]>('/api/courses'),
+  getCourseDetail: (_userId: number, courseId: number) =>
+    req<CourseDetail>(`/api/courses/${courseId}`),
+  getLessonDetail: (_userId: number, courseId: number, lessonId: number) =>
+    req<LessonDetail>(`/api/courses/${courseId}/lessons/${lessonId}`),
+  toggleDemoPurchase: (_userId: number, courseId: number, purchased: boolean) =>
+    req('/api/demo/purchase', {
       method: 'POST',
       body: JSON.stringify({ courseId, purchased }),
     }),
+
+  // Reading Progress & Heartbeat
   sendHeartbeat: (
-    userId: number,
+    _userId: number,
     payload: {
       courseId: number;
       lessonId: number;
@@ -292,31 +519,30 @@ export const api = {
     },
     options?: { keepalive?: boolean }
   ) =>
-    req('/api/progress/heartbeat', userId, {
+    req('/api/progress/heartbeat', {
       method: 'POST',
       body: JSON.stringify(payload),
       keepalive: options?.keepalive,
     }),
-  markCompleted: (userId: number, courseId: number, lessonId: number, completed: boolean) =>
-    req('/api/progress/complete', userId, {
+  markCompleted: (_userId: number, courseId: number, lessonId: number, completed: boolean) =>
+    req('/api/progress/complete', {
       method: 'POST',
       body: JSON.stringify({ courseId, lessonId, completed }),
     }),
-  getCurrentProgress: (userId: number) =>
-    req<ProgressSnapshot>('/api/progress/current', userId),
-  getProgressStats: () => req<any>('/api/progress/stats', 1001),
+  getCurrentProgress: (_userId?: number) => req<ProgressSnapshot>('/api/progress/current'),
+  getProgressStats: () => req<any>('/api/progress/stats'),
   runProgressBenchmark: (totalRequests = 300, simulatedUsers = 10) =>
-    req<any>('/api/progress/benchmark', 1001, {
+    req<any>('/api/progress/benchmark', {
       method: 'POST',
       body: JSON.stringify({ totalRequests, simulatedUsers }),
     }),
-  getMyQuota: (userId: number) => req<QuotaSummary>('/api/quota/me', userId),
+  getMyQuota: (_userId?: number) => req<QuotaSummary>('/api/quota/me'),
 
   // Personal Notes & Wrong-Question Book (Private Isolation)
-  listNotes: (userId: number, lessonId?: number) =>
-    req<StudyNote[]>(lessonId ? `/api/notes?lessonId=${lessonId}` : '/api/notes', userId),
+  listNotes: (_userId: number, lessonId?: number) =>
+    req<StudyNote[]>(lessonId ? `/api/notes?lessonId=${lessonId}` : '/api/notes'),
   createNote: (
-    userId: number,
+    _userId: number,
     payload: {
       courseId: number;
       lessonId: number;
@@ -325,55 +551,54 @@ export const api = {
       content: string;
     }
   ) =>
-    req<StudyNote>('/api/notes', userId, {
+    req<StudyNote>('/api/notes', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteNote: (userId: number, noteId: number) =>
-    req(`/api/notes/${noteId}`, userId, { method: 'DELETE' }),
+  deleteNote: (_userId: number, noteId: number) =>
+    req(`/api/notes/${noteId}`, { method: 'DELETE' }),
 
   // Multi-turn Conversations
-  listConversations: (userId: number, courseId?: number) =>
+  listConversations: (_userId: number, courseId?: number) =>
     req<ConversationSummary[]>(
-      courseId ? `/ai/tutor/conversations?courseId=${courseId}` : '/ai/tutor/conversations',
-      userId
+      courseId ? `/ai/tutor/conversations?courseId=${courseId}` : '/ai/tutor/conversations'
     ),
-  getConversationMessages: (userId: number, convId: number) =>
-    req<any[]>(`/ai/tutor/conversations/${convId}/messages`, userId),
-  deleteConversation: (userId: number, convId: number) =>
-    req(`/ai/tutor/conversations/${convId}`, userId, { method: 'DELETE' }),
+  getConversationMessages: (_userId: number, convId: number) =>
+    req<any[]>(`/ai/tutor/conversations/${convId}/messages`),
+  deleteConversation: (_userId: number, convId: number) =>
+    req(`/ai/tutor/conversations/${convId}`, { method: 'DELETE' }),
 
   // AI Pop-Quiz
-  generateQuiz: (userId: number, courseId: number, lessonId: number) =>
-    req<{ lessonTitle: string; questions: QuizQuestion[] }>('/ai/tutor/quiz/generate', userId, {
+  generateQuiz: (_userId: number, courseId: number, lessonId: number) =>
+    req<QuizGenerateResponse>('/ai/tutor/quiz/generate', {
       method: 'POST',
       body: JSON.stringify({ courseId, lessonId }),
     }),
-  gradeQuiz: (userId: number, questions: QuizQuestion[], answers: Record<string, string>) =>
-    req<QuizGradeResult>('/ai/tutor/quiz/grade', userId, {
+  gradeQuiz: (_userId: number, questions: QuizQuestion[], answers: Record<string, string>) =>
+    req<QuizGradeResult>('/ai/tutor/quiz/grade', {
       method: 'POST',
       body: JSON.stringify({ questions, answers }),
     }),
 
-  // Admin & Upload & Eval Lab
-  listAdminCourses: () => req<AdminCourseSummary[]>('/api/admin/courses', 1001),
+  // Admin & Upload & Eval Lab (ADMIN role required)
+  listAdminCourses: () => req<AdminCourseSummary[]>('/api/admin/courses'),
   createAdminCourse: (payload: {
     title: string;
     subtitle?: string;
     isFree: boolean;
     priceCents: number;
   }) =>
-    req<AdminCourseSummary>('/api/admin/courses', 1001, {
+    req<AdminCourseSummary>('/api/admin/courses', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  listAdminLessons: () => req<AdminLessonSummary[]>('/api/admin/lessons', 1001),
-  getAdminLessonRaw: (lessonId: number) => req<any>(`/api/admin/lessons/${lessonId}`, 1001),
+  listAdminLessons: () => req<AdminLessonSummary[]>('/api/admin/lessons'),
+  getAdminLessonRaw: (lessonId: number) => req<any>(`/api/admin/lessons/${lessonId}`),
   updateAdminLesson: (
     lessonId: number,
     payload: { title: string; isFree: boolean; markdownContent: string }
   ) =>
-    req<any>(`/api/admin/lessons/${lessonId}`, 1001, {
+    req<any>(`/api/admin/lessons/${lessonId}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -382,9 +607,10 @@ export const api = {
     fd.append('file', file);
     const res = await fetch(`/api/admin/lessons/${lessonId}/upload`, {
       method: 'POST',
+      headers: getAuthHeaders(),
       body: fd,
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw new Error(await extractErrorMessage(res));
     return res.json();
   },
   importCourseBook: async (
@@ -399,21 +625,23 @@ export const api = {
     fd.append('freeFirstLesson', String(freeFirstLesson));
     const res = await fetch(`/api/admin/courses/${courseId}/import-book`, {
       method: 'POST',
+      headers: getAuthHeaders(),
       body: fd,
     });
-    if (!res.ok) throw new Error(await res.text());
+    if (!res.ok) throw new Error(await extractErrorMessage(res));
     return res.json();
   },
-  listIngestJobs: () => req<IngestJob[]>('/api/admin/ingest-jobs', 1001),
+  listIngestJobs: () => req<IngestJob[]>('/api/admin/ingest-jobs'),
   retryIngestJob: (jobId: number) =>
-    req<any>(`/api/admin/ingest-jobs/${jobId}/retry`, 1001, { method: 'POST' }),
-  getRagStats: () => req<RagStats>('/internal/rag/stats', 1001),
+    req<any>(`/api/admin/ingest-jobs/${jobId}/retry`, { method: 'POST' }),
+  getRagStats: () => req<RagStats>('/internal/rag/stats'),
   syncLessonNow: (lessonId: number) =>
-    req<any>(`/internal/rag/sync/${lessonId}?force=true`, 1001, { method: 'POST' }),
+    req<any>(`/internal/rag/sync/${lessonId}?force=true`, { method: 'POST' }),
   syncAllNow: (force = false) =>
-    req<any>(`/internal/rag/sync-all?force=${force}`, 1001, { method: 'POST' }),
-  runEval: () => req<EvalReport>('/internal/rag/eval/run', 1001, { method: 'POST' }),
-  getLatestEval: () => req<EvalReport | { empty: true }>('/internal/rag/eval/latest', 1001),
+    req<any>(`/internal/rag/sync-all?force=${force}`, { method: 'POST' }),
+  runEval: (includeJudge = false) =>
+    req<EvalReport>(`/internal/rag/eval/run?includeJudge=${includeJudge}`, { method: 'POST' }),
+  getLatestEval: () => req<EvalReport | { empty: true }>('/internal/rag/eval/latest'),
 };
 
 export function slugifyHeading(title: string): string {

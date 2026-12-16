@@ -21,7 +21,10 @@ public class UserLessonProgress {
     @Column(name = "read_percent", nullable = false)
     private Integer readPercent = 0;
 
-    @Column(name = "active_heading", nullable = false, length = 128)
+    @Column(name = "latest_read_percent", nullable = false)
+    private Integer latestReadPercent = 0;
+
+    @Column(name = "active_heading", nullable = false, length = 180)
     private String activeHeading = "";
 
     @Column(name = "stay_seconds", nullable = false)
@@ -41,6 +44,8 @@ public class UserLessonProgress {
     public void setLessonId(Long lessonId) { this.lessonId = lessonId; }
     public Integer getReadPercent() { return readPercent; }
     public void setReadPercent(Integer readPercent) { this.readPercent = readPercent; }
+    public Integer getLatestReadPercent() { return latestReadPercent; }
+    public void setLatestReadPercent(Integer latestReadPercent) { this.latestReadPercent = latestReadPercent; }
     public String getActiveHeading() { return activeHeading; }
     public void setActiveHeading(String activeHeading) { this.activeHeading = activeHeading; }
     public Integer getStaySeconds() { return staySeconds; }

@@ -11,12 +11,33 @@ services:
       - "5433:5432"
     volumes:
       - zhiyuan_pg_data:/var/lib/postgresql/data
-      - ./infra/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./infra:/schema:ro
+      - ./infra/bootstrap.sql:/docker-entrypoint-initdb.d/01-bootstrap.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U zhiyuan -d zhiyuan_rag"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U zhiyuan -d zhiyuan_rag"]
       interval: 5s
       timeout: 5s
       retries: 10
+    networks:
+      - zhiyuan-net
+
+  zhiyuan-migrate:
+    image: pgvector/pgvector:pg16
+    container_name: zhiyuan-migrate
+    restart: "no"
+    depends_on:
+      zhiyuan-postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: zhiyuan-postgres
+      PGPORT: 5432
+      PGDATABASE: zhiyuan_rag
+      PGUSER: zhiyuan
+      PGPASSWORD: zhiyuan_password
+      SCHEMA_DIR: /schema
+    volumes:
+      - ./infra:/schema:ro
+    command: ["sh", "/schema/migrate.sh"]
     networks:
       - zhiyuan-net
 

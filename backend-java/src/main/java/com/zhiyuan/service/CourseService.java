@@ -115,9 +115,17 @@ public class CourseService {
         Map<Long, List<UserLessonProgress>> progressByCourse = allProgress.stream()
                 .collect(Collectors.groupingBy(UserLessonProgress::getCourseId));
 
+        // Batch-load all lessons in a single SQL IN query to eliminate N+1 queries
+        List<Long> courseIds = courses.stream().map(Course::getId).toList();
+        Map<Long, List<Lesson>> lessonsByCourse = courseIds.isEmpty()
+                ? Collections.emptyMap()
+                : lessonRepository.findByCourseIdInOrderByCourseIdAscChapterIdAscLessonOrderAsc(courseIds)
+                        .stream()
+                        .collect(Collectors.groupingBy(Lesson::getCourseId, LinkedHashMap::new, Collectors.toList()));
+
         List<Map<String, Object>> result = new ArrayList<>();
         for (Course course : courses) {
-            List<Lesson> lessons = lessonRepository.findByCourseIdOrderByChapterIdAscLessonOrderAsc(course.getId());
+            List<Lesson> lessons = lessonsByCourse.getOrDefault(course.getId(), Collections.emptyList());
             List<UserLessonProgress> courseProgress = progressByCourse.getOrDefault(course.getId(), Collections.emptyList());
             long completedCount = courseProgress.stream().filter(p -> Boolean.TRUE.equals(p.getIsCompleted())).count();
             UserLessonProgress latest = courseProgress.stream()
@@ -443,7 +451,7 @@ public class CourseService {
         resp.put("importMode", normalizedMode);
         resp.put("freeFirstLesson", freeFirstLesson);
         resp.put("status", parentJob.getStatus());
-        resp.put("mqPublished", true);
+        resp.put("dispatchStatus", "QUEUED");
         resp.put("outboxEventId", eventId);
         return resp;
     }
@@ -486,7 +494,7 @@ public class CourseService {
                 "jobId", job.getId(),
                 "lessonId", job.getLessonId(),
                 "status", job.getStatus(),
-                "mqPublished", true,
+                "dispatchStatus", "QUEUED",
                 "outboxEventId", eventId
         );
     }
@@ -540,7 +548,7 @@ public class CourseService {
         resp.put("jobId", job.getId());
         resp.put("contentHash", newHash);
         resp.put("changed", changed);
-        resp.put("mqPublished", true);
+        resp.put("dispatchStatus", "QUEUED");
         resp.put("outboxEventId", eventId);
         resp.put("updatedAt", lesson.getUpdatedAt());
         return resp;
@@ -581,7 +589,7 @@ public class CourseService {
         resp.put("lessonId", lessonId);
         resp.put("fileName", originalName);
         resp.put("status", job.getStatus());
-        resp.put("mqPublished", true);
+        resp.put("dispatchStatus", "QUEUED");
         resp.put("outboxEventId", eventId);
         return resp;
     }

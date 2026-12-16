@@ -26,8 +26,10 @@ const emit = defineEmits<{
 
 const loading = ref(true);
 const grading = ref(false);
+const gradeError = ref('');
 const error = ref('');
 const questions = ref<QuizQuestion[]>([]);
+const truncationNotice = ref<string | null>(null);
 const answers = ref<Record<string, string>>({});
 const gradeResult = ref<QuizGradeResult | null>(null);
 const savedNoteIds = ref<Set<number>>(new Set());
@@ -36,11 +38,13 @@ const loadQuiz = async () => {
   loading.value = true;
   error.value = '';
   gradeResult.value = null;
+  truncationNotice.value = null;
   answers.value = {};
   savedNoteIds.value = new Set();
   try {
     const res = await api.generateQuiz(props.userId, props.courseId, props.lessonId);
     questions.value = res.questions;
+    truncationNotice.value = res.truncationNotice ?? null;
   } catch (e: any) {
     error.value = e?.message || '生成随堂自测失败';
   } finally {
@@ -61,17 +65,21 @@ onUnmounted(() => {
 });
 
 const handleSubmit = async () => {
+  gradeError.value = '';
   grading.value = true;
   try {
     gradeResult.value = await api.gradeQuiz(props.userId, questions.value, answers.value);
   } catch (e: any) {
-    error.value = e?.message || '批改失败';
+    gradeError.value = e?.message || '批改失败';
   } finally {
     grading.value = false;
   }
 };
 
 const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
+  if (item.pending || item.correct !== false || !item.mistakeNoteTitle || !item.mistakeNoteContent) {
+    return;
+  }
   await api.createNote(props.userId, {
     courseId: props.courseId,
     lessonId: props.lessonId,
@@ -151,12 +159,21 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
         </div>
 
         <template v-else>
+          <!-- 长文截断提示 -->
+          <div
+            v-if="truncationNotice"
+            role="note"
+            class="px-3.5 py-2.5 rounded-lg border border-ochre/35 bg-ochre-soft/55 text-[11.5px] text-ink-2 leading-relaxed"
+          >
+            {{ truncationNotice }}
+          </div>
+
           <!-- 批改成绩账单 -->
           <div
             v-if="gradeResult"
             class="p-4 rounded-lg border border-line bg-surface flex flex-wrap items-center justify-between gap-4"
             :class="
-              gradeResult.accuracyPercent >= 60
+              (gradeResult.accuracyPercent ?? 0) >= 60
                 ? 'border-l-2 border-l-celadon'
                 : 'border-l-2 border-l-ochre'
             "
@@ -169,12 +186,13 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
                 <span
                   :class="[
                     'font-mono text-xs font-semibold px-1.5 py-px rounded-[4px] tabular-nums',
-                    gradeResult.accuracyPercent >= 60
+                    (gradeResult.accuracyPercent ?? 0) >= 60
                       ? 'bg-celadon-soft text-celadon'
                       : 'bg-ochre-soft text-ochre',
                   ]"
                 >
-                  正确率 {{ gradeResult.accuracyPercent }}%
+                  {{ gradeResult.total ? '正确率 ' + gradeResult.accuracyPercent + '%' : '暂无评分' }}
+                  <span v-if="gradeResult.pendingCount"> · {{ gradeResult.pendingCount }} 题待批改</span>
                 </span>
               </div>
               <div class="text-[11px] text-ink-3">
@@ -271,11 +289,12 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
                     ]"
                   >
                     <CheckCircle2 v-if="r.correct" class="w-4 h-4" aria-hidden="true" />
-                    <XCircle v-else class="w-4 h-4" aria-hidden="true" />
-                    {{ r.correct ? '回答正确' : `参考答案：${r.correctAnswer}` }}
+                    <XCircle v-else-if="!r.pending" class="w-4 h-4" aria-hidden="true" />
+                    {{ r.pending ? '待批改' : r.correct ? '回答正确' : `参考答案：${r.correctAnswer}` }}
                   </div>
                   <button
                     type="button"
+                    v-if="r.correct === false"
                     @click="saveToWrongBook(r)"
                     :disabled="savedNoteIds.has(r.id)"
                     :class="[
@@ -299,7 +318,7 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
 
       <!-- 底部提交栏 -->
       <div
-        v-if="!loading && !error && !gradeResult"
+        v-if="!loading && !error && (!gradeResult || gradeResult.pendingCount)"
         class="px-6 py-3.5 border-t border-line bg-surface flex items-center justify-end gap-2.5"
       >
         <button
@@ -309,6 +328,7 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
         >
           稍后再测
         </button>
+        <span v-if="gradeError" role="alert">{{ gradeError }}</span>
         <button
           type="button"
           @click="handleSubmit"
@@ -316,7 +336,7 @@ const saveToWrongBook = async (item: QuizGradeResult['results'][0]) => {
           class="h-9 px-5 rounded-lg bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
         >
           <Loader2 v-if="grading" class="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-          提交并由 AI 批改
+          {{ gradeResult ? '重试批改' : '提交并由 AI 批改' }}
         </button>
       </div>
     </div>

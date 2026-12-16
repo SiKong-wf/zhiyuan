@@ -1,6 +1,12 @@
 package com.zhiyuan.controller;
 
+import com.zhiyuan.dto.ProgressDtos.BenchmarkRequest;
+import com.zhiyuan.dto.ProgressDtos.CompleteLessonRequest;
+import com.zhiyuan.dto.ProgressDtos.HeartbeatRequest;
+import com.zhiyuan.security.AuthenticatedUser;
 import com.zhiyuan.service.ProgressHeartbeatService;
+import jakarta.validation.Valid;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.Map;
@@ -17,39 +23,32 @@ public class ProgressController {
 
     @PostMapping("/heartbeat")
     public Map<String, Object> heartbeat(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId,
-            @RequestBody Map<String, Object> body
+            @AuthenticationPrincipal AuthenticatedUser user,
+            @Valid @RequestBody HeartbeatRequest body
     ) {
-        Long courseId = Long.valueOf(String.valueOf(body.get("courseId")));
-        Long lessonId = Long.valueOf(String.valueOf(body.get("lessonId")));
-        Integer readPercent = body.get("readPercent") != null
-                ? Integer.valueOf(String.valueOf(body.get("readPercent")))
-                : 0;
-        String activeHeading = body.get("activeHeading") != null
-                ? String.valueOf(body.get("activeHeading"))
-                : "";
-        Integer deltaSeconds = body.get("deltaSeconds") != null
-                ? Integer.valueOf(String.valueOf(body.get("deltaSeconds")))
-                : 15;
-        return progressService.recordHeartbeat(userId, courseId, lessonId, readPercent, activeHeading, deltaSeconds);
+        return progressService.recordHeartbeat(
+                user.userId(),
+                body.courseId(),
+                body.lessonId(),
+                body.readPercent() != null ? body.readPercent() : 0,
+                body.activeHeading() != null ? body.activeHeading() : "",
+                body.deltaSeconds() != null ? body.deltaSeconds() : 15,
+                body.eventTimeMs()
+        );
     }
 
     @PostMapping("/complete")
     public Map<String, Object> markCompleted(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId,
-            @RequestBody Map<String, Object> body
+            @AuthenticationPrincipal AuthenticatedUser user,
+            @Valid @RequestBody CompleteLessonRequest body
     ) {
-        Long courseId = Long.valueOf(String.valueOf(body.get("courseId")));
-        Long lessonId = Long.valueOf(String.valueOf(body.get("lessonId")));
-        boolean completed = Boolean.parseBoolean(String.valueOf(body.getOrDefault("completed", true)));
-        return progressService.markCompleted(userId, courseId, lessonId, completed);
+        boolean completed = body.completed() == null || body.completed();
+        return progressService.markCompleted(user.userId(), body.courseId(), body.lessonId(), completed);
     }
 
     @GetMapping("/current")
-    public Map<String, Object> getCurrent(
-            @RequestHeader(value = "X-User-Id", defaultValue = "1001") Long userId
-    ) {
-        return progressService.getCurrentSnapshot(userId);
+    public Map<String, Object> getCurrent(@AuthenticationPrincipal AuthenticatedUser user) {
+        return progressService.getCurrentSnapshot(user.userId());
     }
 
     @GetMapping("/stats")
@@ -58,13 +57,9 @@ public class ProgressController {
     }
 
     @PostMapping("/benchmark")
-    public Map<String, Object> runBenchmark(@RequestBody(required = false) Map<String, Object> body) {
-        int requests = body != null && body.get("totalRequests") != null
-                ? Integer.parseInt(String.valueOf(body.get("totalRequests")))
-                : 300;
-        int users = body != null && body.get("simulatedUsers") != null
-                ? Integer.parseInt(String.valueOf(body.get("simulatedUsers")))
-                : 10;
+    public Map<String, Object> runBenchmark(@Valid @RequestBody(required = false) BenchmarkRequest body) {
+        int requests = body != null && body.totalRequests() != null ? body.totalRequests() : 300;
+        int users = body != null && body.simulatedUsers() != null ? body.simulatedUsers() : 10;
         return progressService.runCoalescingBenchmark(requests, users);
     }
 }

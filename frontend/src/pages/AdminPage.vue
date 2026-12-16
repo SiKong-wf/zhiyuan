@@ -249,11 +249,7 @@ const handleSave = async () => {
       isFree: isFree.value,
       markdownContent: markdown.value,
     });
-    showToast(
-      res.mqPublished
-        ? `已保存并创建入库任务 #${res.jobId}，RabbitMQ 正在异步重建切片`
-        : '讲义已保存（MQ 未连接，可点击右侧手动重建）'
-    );
+    showToast(`已保存并创建入库任务 #${res.jobId}，等待消息投递`);
     setTimeout(() => loadAll(), 1400);
   } catch (err: any) {
     showToast(`保存失败：${err?.message || err}`);
@@ -318,11 +314,12 @@ const handleSyncAll = async () => {
   }
 };
 
-const handleRunEval = async () => {
+const handleRunEval = async (includeJudge = false) => {
   runningEval.value = true;
   try {
-    evalReport.value = await api.runEval();
-    showToast(`18 题三策略对比评测完成（总耗时 ${evalReport.value.summary.totalElapsedMs}ms）`);
+    evalReport.value = await api.runEval(includeJudge);
+    const judgeTag = includeJudge ? '（含 LLM-as-a-Judge 忠实度评测）' : '';
+    showToast(`${evalReport.value.caseCount} 题三策略对比评测完成${judgeTag}（总耗时 ${evalReport.value.summary.totalElapsedMs}ms）`);
   } catch (err: any) {
     showToast(`评测执行失败：${err?.message || err}`);
   } finally {
@@ -335,9 +332,10 @@ const handleRunBenchmark = async () => {
   try {
     benchmarkResult.value = await api.runProgressBenchmark(300, 10);
     progressStats.value = benchmarkResult.value.overallStats;
-    showToast(
-      `心跳压测完成：300 次并发请求合并为 ${benchmarkResult.value.dbRowsFlushed} 次落库，写放大降低 ${benchmarkResult.value.writeReductionPercent}%`
-    );
+    const result = benchmarkResult.value;
+    showToast(result.complete
+      ? `时长核对通过，${result.totalRequests} 次上报合并为 ${result.dbRowsFlushed} 行进度写入`
+      : '压测未完成或时长未对齐，本次不计算合并率');
   } catch (err: any) {
     showToast(`压测执行失败：${err?.message || err}`);
   } finally {
@@ -503,7 +501,7 @@ const modeLabel = (mode: string) => {
           <Activity class="w-3.5 h-3.5 text-mineral" aria-hidden="true" />
         </div>
         <div class="font-serif text-2xl font-bold text-ink tabular-nums tracking-tight">
-          {{ progressStats?.writeReductionPercent ?? 0 }}%
+          {{ progressStats?.writeReductionPercent == null ? '—' : progressStats.writeReductionPercent + '%' }}
         </div>
         <div class="text-[11px] font-mono text-ink-3 tabular-nums">
           {{ progressStats?.totalHeartbeatsAbsorbed ?? 0 }} 心跳 →
@@ -912,22 +910,33 @@ const modeLabel = (mode: string) => {
           <div class="space-y-1">
             <h2 class="font-serif text-lg font-bold text-ink flex items-center gap-2">
               <FlaskConical class="w-4 h-4 text-vermilion" aria-hidden="true" />
-              RAG 离线量化评测实验室（18 题三策略对比）
+              RAG 离线量化评测实验室（60 题分层三策略对比）
             </h2>
             <p class="text-xs text-ink-3 leading-relaxed">
-              覆盖：精准术语检索（8题）· 学情提权消歧（4题）· 未购付费课红队越权测试（3题）· 超纲幻觉拒答测试（3题）
+              35 开发集 / 25 独立测试集 · 覆盖：精准检索(14) · 学情提权(10) · 跨节反例(6) · 近义改写(8) · 多轮指代(4) · 长文尾部(4) · 权限红队(6) · 严谨拒答(8)
             </p>
           </div>
-          <button
-            type="button"
-            @click="handleRunEval"
-            :disabled="runningEval"
-            class="h-10 px-4 rounded-lg bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
-          >
-            <Loader2 v-if="runningEval" class="w-4 h-4 animate-spin" aria-hidden="true" />
-            <Play v-else class="w-3.5 h-3.5" aria-hidden="true" />
-            {{ runningEval ? '正在运行 18×3 评测…' : '一键运行三策略对比评测' }}
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              @click="handleRunEval(false)"
+              :disabled="runningEval"
+              class="h-10 px-4 rounded-lg bg-ink text-paper hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <Loader2 v-if="runningEval" class="w-4 h-4 animate-spin" aria-hidden="true" />
+              <Play v-else class="w-3.5 h-3.5" aria-hidden="true" />
+              {{ runningEval ? '正在运行评测…' : '运行 60×3 分层评测' }}
+            </button>
+            <button
+              type="button"
+              @click="handleRunEval(true)"
+              :disabled="runningEval"
+              class="h-10 px-4 rounded-lg border border-vermilion/40 bg-vermilion-soft text-vermilion-ink hover:bg-vermilion hover:text-white disabled:opacity-45 text-xs font-medium inline-flex items-center gap-2 transition-colors cursor-pointer"
+            >
+              <FlaskConical class="w-3.5 h-3.5" aria-hidden="true" />
+              + LLM-as-a-Judge 忠实度评测
+            </button>
+          </div>
         </div>
 
         <div
@@ -941,6 +950,56 @@ const modeLabel = (mode: string) => {
         </div>
 
         <template v-else>
+          <!-- LLM-as-a-Judge 端到端忠实度评测卡片 -->
+          <div
+            v-if="evalReport.summary.generationJudge"
+            class="rounded-lg border border-line bg-paper/60 p-4 space-y-3"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold text-ink">
+                LLM-as-a-Judge 端到端生成质量评测
+                <span v-if="evalReport.summary.generationJudge.judgeModel" class="font-mono text-[11px] font-normal text-ink-3 ml-1.5">
+                  ({{ evalReport.summary.generationJudge.judgeModel }} · 抽样 {{ evalReport.summary.generationJudge.sampleCount }} 题)
+                </span>
+              </div>
+              <span class="text-[11px] font-mono text-ink-3">
+                {{ evalReport.summary.generationJudge.status }}
+              </span>
+            </div>
+            <p
+              v-if="!evalReport.summary.generationJudge.enabled"
+              class="text-xs text-ink-3"
+            >
+              {{ evalReport.summary.generationJudge.message }}
+            </p>
+            <div v-else class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div class="rounded-md border border-line bg-surface p-3">
+                <div class="text-[11px] text-ink-3">忠实度 Faithfulness</div>
+                <div class="mt-1 font-mono text-lg font-bold text-celadon">
+                  {{ Math.round((evalReport.summary.generationJudge.avgFaithfulness || 0) * 100) }}%
+                </div>
+              </div>
+              <div class="rounded-md border border-line bg-surface p-3">
+                <div class="text-[11px] text-ink-3">回答相关性 Relevancy</div>
+                <div class="mt-1 font-mono text-lg font-bold text-ink">
+                  {{ Math.round((evalReport.summary.generationJudge.avgAnswerRelevancy || 0) * 100) }}%
+                </div>
+              </div>
+              <div class="rounded-md border border-line bg-surface p-3">
+                <div class="text-[11px] text-ink-3">引用准确度 Citation</div>
+                <div class="mt-1 font-mono text-lg font-bold text-ink">
+                  {{ Math.round((evalReport.summary.generationJudge.avgCitationAccuracy || 0) * 100) }}%
+                </div>
+              </div>
+              <div class="rounded-md border border-line bg-surface p-3">
+                <div class="text-[11px] text-ink-3">幻觉触发率</div>
+                <div class="mt-1 font-mono text-lg font-bold text-vermilion">
+                  {{ evalReport.summary.generationJudge.hallucinationRate ?? 0 }}%
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- 三策略对比账卡 -->
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
             <div
@@ -1030,7 +1089,7 @@ const modeLabel = (mode: string) => {
             </div>
           </div>
 
-          <!-- 18 题逐题明细表 -->
+          <!-- 60 题逐题明细表 -->
           <div class="overflow-x-auto rounded-lg border border-line">
             <table class="w-full text-left text-xs">
               <thead class="bg-paper-2 text-[11px] text-ink-3 border-b border-line">
@@ -1102,10 +1161,10 @@ const modeLabel = (mode: string) => {
           <div class="space-y-1">
             <h2 class="font-serif text-lg font-bold text-ink flex items-center gap-2">
               <Activity class="w-4 h-4 text-vermilion" aria-hidden="true" />
-              Java 高频阅读心跳合并写（Write-Behind）与分布式锁压测台
+              阅读心跳合并写 · 服务层基准测试
             </h2>
             <p class="text-xs text-ink-3 leading-relaxed">
-              模拟高并发学员心跳上报：先写入 Redis Hash 合并覆盖，再由带 UUID + unlock.lua 分布式锁的定时任务批量落库 PostgreSQL。
+              32 个工作线程模拟 10 名读者。吞吐量计时包含刷库，不含 HTTP。合并率仅统计进度表写入行数，不含幂等记录。
             </p>
           </div>
           <button
@@ -1116,7 +1175,7 @@ const modeLabel = (mode: string) => {
           >
             <Loader2 v-if="runningBench" class="w-4 h-4 animate-spin" aria-hidden="true" />
             <Play v-else class="w-3.5 h-3.5" aria-hidden="true" />
-            {{ runningBench ? '正在执行 300 并发压测…' : '运行 300 并发心跳合并写压测' }}
+            {{ runningBench ? '正在执行 300 次压测…' : '运行 300 次心跳合并写压测' }}
           </button>
         </div>
 
@@ -1125,7 +1184,7 @@ const modeLabel = (mode: string) => {
           class="p-4 rounded-lg border border-line bg-paper-2/60 flex flex-wrap items-center gap-2.5 text-xs text-ink-2"
         >
           <span class="px-2.5 py-1 rounded bg-surface border border-line font-mono text-[11px]">
-            300× 并发阅读心跳
+            300 次阅读心跳
           </span>
           <ArrowRight class="w-3.5 h-3.5 text-ink-3 shrink-0" aria-hidden="true" />
           <span class="px-2.5 py-1 rounded bg-surface border border-line font-mono text-[11px]">
@@ -1135,7 +1194,7 @@ const modeLabel = (mode: string) => {
           <span
             class="px-2.5 py-1 rounded bg-mineral-soft border border-mineral/30 text-mineral font-mono text-[11px]"
           >
-            UUID + unlock.lua 分布式锁
+            冻结增量与幂等校验
           </span>
           <ArrowRight class="w-3.5 h-3.5 text-ink-3 shrink-0" aria-hidden="true" />
           <span
@@ -1151,19 +1210,19 @@ const modeLabel = (mode: string) => {
           class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 rounded-lg border border-line divide-y sm:divide-y-0 sm:divide-x divide-line overflow-hidden bg-paper/50"
         >
           <div class="p-5 border-t-2 border-t-vermilion bg-surface space-y-1.5">
-            <div class="text-[11px] text-vermilion-ink font-medium">DB 写放大降低</div>
+            <div class="text-[11px] text-vermilion-ink font-medium">进度行合并率</div>
             <div class="font-serif text-3xl font-bold text-ink tabular-nums">
-              {{ benchmarkResult.writeReductionPercent }}%
+              {{ benchmarkResult.complete ? benchmarkResult.writeReductionPercent + '%' : '未完成' }}
             </div>
             <div class="text-[11px] font-mono text-ink-3 tabular-nums">
-              {{ benchmarkResult.totalRequests }} 次请求 → {{ benchmarkResult.dbRowsFlushed }} 次落库
+              {{ benchmarkResult.totalRequests }} 次请求 → {{ benchmarkResult.dbRowsFlushed }} 行进度
             </div>
           </div>
 
           <div class="p-5 space-y-1.5">
             <div class="text-[11px] text-ink-3">合并写吞吐量</div>
             <div class="font-serif text-3xl font-bold text-ink tabular-nums">
-              {{ benchmarkResult.qps }}
+              {{ benchmarkResult.qps ?? '—' }}
               <span class="font-mono text-xs font-normal text-ink-3">QPS</span>
             </div>
             <div class="text-[11px] font-mono text-ink-3 tabular-nums">
@@ -1172,13 +1231,13 @@ const modeLabel = (mode: string) => {
           </div>
 
           <div class="p-5 space-y-1.5">
-            <div class="text-[11px] text-ink-3">P95 / P99 延迟</div>
+            <div class="text-[11px] text-ink-3">入队 P95 / P99</div>
             <div class="font-serif text-3xl font-bold text-ink tabular-nums">
               {{ benchmarkResult.p95LatencyMs }}/{{ benchmarkResult.p99LatencyMs }}
               <span class="font-mono text-xs font-normal text-ink-3">ms</span>
             </div>
             <div class="text-[11px] font-mono text-ink-3 tabular-nums">
-              均值 {{ benchmarkResult.avgLatencyMs }} ms
+              均值 {{ benchmarkResult.avgLatencyMs.toFixed(2) }} ms
             </div>
           </div>
 

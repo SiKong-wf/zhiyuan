@@ -2,7 +2,9 @@ import json
 import logging
 import time
 from typing import Any, Dict, List, Optional
-import pika
+from contextlib import contextmanager
+from contextvars import ContextVar
+from app.core.tracing import get_current_trace_id
 
 from app.core.config import settings
 from app.core.db import get_pg_conn
@@ -12,9 +14,46 @@ from app.rag.chunker import (
     compute_content_hash,
     tokenize_for_tsv,
 )
-from app.rag.embedder import embedder
+from app.rag.embedder import EmbeddingUnavailableError, embedder
 
 logger = logging.getLogger(__name__)
+
+
+# A delivery owns one transaction across all writes, including the inbox receipt.
+_delivery_conn = ContextVar("delivery_conn", default=None)
+
+
+@contextmanager
+def _job_conn():
+    current = _delivery_conn.get()
+    if current is not None:
+        yield current
+    else:
+        with get_pg_conn() as conn:
+            yield conn
+            conn.commit()
+
+
+@contextmanager
+def delivery(msg_id: str, event: str):
+    with get_pg_conn() as conn:
+        claimed = conn.execute(
+            """INSERT INTO mq_consumed_log (msg_id, event_type) VALUES (%s, %s)
+               ON CONFLICT (msg_id) DO NOTHING RETURNING msg_id""", (msg_id, event)
+        ).fetchone()
+        token = _delivery_conn.set(conn)
+        try:
+            yield bool(claimed)
+            conn.commit()
+        finally:
+            _delivery_conn.reset(token)
+
+
+def record_delivery_failure(payload, exc):
+    job = payload.get("jobId")
+    if job:
+        _update_job(int(job), "FAILED", error_message=str(exc))
+        _refresh_parent_book_job(payload.get("parentJobId"))
 
 
 def _update_job(
@@ -27,7 +66,7 @@ def _update_job(
     if not job_id:
         return
     try:
-        with get_pg_conn() as conn:
+        with _job_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -38,8 +77,9 @@ def _update_job(
                     """,
                     (status, child_count, elapsed_ms, error_message[:500], job_id),
                 )
-                conn.commit()
     except Exception as exc:
+        if _delivery_conn.get() is not None:
+            raise
         logger.warning("Failed updating rag_ingest_jobs id=%s: %s", job_id, exc)
 
 
@@ -48,8 +88,9 @@ def _refresh_parent_book_job(parent_job_id: Optional[int]) -> None:
     if not parent_job_id:
         return
     try:
-        with get_pg_conn() as conn:
+        with _job_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT id FROM rag_ingest_jobs WHERE id=%s FOR UPDATE", (parent_job_id,))
                 cur.execute(
                     """
                     SELECT
@@ -100,41 +141,10 @@ def _refresh_parent_book_job(parent_job_id: Optional[int]) -> None:
                         parent_job_id,
                     ),
                 )
-                conn.commit()
     except Exception as exc:
+        if _delivery_conn.get() is not None:
+            raise
         logger.warning("Failed refreshing parent book job id=%s: %s", parent_job_id, exc)
-
-
-def _publish_fanout_events(events: List[Dict[str, Any]]) -> bool:
-    """Publish fan-out course.doc.updated messages to RabbitMQ in a single connection."""
-    if not events:
-        return True
-    try:
-        credentials = pika.PlainCredentials(settings.rabbit_user, settings.rabbit_password)
-        params = pika.ConnectionParameters(
-            host=settings.rabbit_host,
-            port=settings.rabbit_port,
-            credentials=credentials,
-            heartbeat=30,
-        )
-        conn = pika.BlockingConnection(params)
-        ch = conn.channel()
-        ch.exchange_declare(exchange=settings.rabbit_exchange, exchange_type="topic", durable=True)
-        for ev in events:
-            ch.basic_publish(
-                exchange=settings.rabbit_exchange,
-                routing_key="course.doc.updated",
-                body=json.dumps(ev, ensure_ascii=False).encode("utf-8"),
-                properties=pika.BasicProperties(
-                    content_type="application/json",
-                    delivery_mode=2,
-                ),
-            )
-        conn.close()
-        return True
-    except Exception as exc:
-        logger.warning("Fan-out MQ publish failed (%s), falling back to sequential sync", exc)
-        return False
 
 
 def sync_lesson(
@@ -143,12 +153,12 @@ def sync_lesson(
     job_id: Optional[int] = None,
     parent_job_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Idempotently Parent-Child chunk, embed, and atomically replace chunks for one Markdown lesson."""
+    """Idempotently chunk, embed, and atomically replace chunks for one Markdown lesson."""
     t0 = time.perf_counter()
     try:
         _update_job(job_id, "PARSING")
 
-        with get_pg_conn() as conn:
+        with _job_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -164,7 +174,6 @@ def sync_lesson(
                 lesson = cur.fetchone()
                 if not lesson:
                     cur.execute("DELETE FROM course_knowledge_chunk WHERE lesson_id = %s", (lesson_id,))
-                    conn.commit()
                     _update_job(job_id, "SUCCEEDED", 0, int((time.perf_counter() - t0) * 1000))
                     _refresh_parent_book_job(parent_job_id)
                     return {"lessonId": lesson_id, "status": "deleted", "chunks": 0}
@@ -179,7 +188,7 @@ def sync_lesson(
                 if not force:
                     cur.execute(
                         """
-                        SELECT content_hash
+                        SELECT content_hash, embedding_model, chunk_version, index_version
                         FROM course_knowledge_chunk
                         WHERE lesson_id = %s
                         LIMIT 1
@@ -187,7 +196,13 @@ def sync_lesson(
                         (lesson_id,),
                     )
                     existing = cur.fetchone()
-                    if existing and existing["content_hash"] == content_hash:
+                    if (
+                        existing
+                        and existing["content_hash"] == content_hash
+                        and existing.get("embedding_model") == embedder.model_version
+                        and existing.get("chunk_version") == embedder.chunk_version
+                        and existing.get("index_version") == embedder.index_version
+                    ):
                         elapsed_ms = int((time.perf_counter() - t0) * 1000)
                         _update_job(job_id, "SUCCEEDED", 0, elapsed_ms)
                         _refresh_parent_book_job(parent_job_id)
@@ -195,6 +210,7 @@ def sync_lesson(
                             "lessonId": lesson_id,
                             "status": "skipped_idempotent",
                             "contentHash": content_hash,
+                            "indexVersion": embedder.index_version,
                             "elapsedMs": elapsed_ms,
                         }
 
@@ -208,7 +224,12 @@ def sync_lesson(
                 _update_job(job_id, "EMBEDDING", len(chunks))
 
                 all_texts = [c.content for c in chunks]
-                all_vectors = embedder.embed_texts(all_texts) if all_texts else []
+                try:
+                    all_vectors = embedder.embed_texts(all_texts) if all_texts else []
+                except EmbeddingUnavailableError as exc:
+                    raise EmbeddingUnavailableError(
+                        f"向量模型不可用，已暂停写入以防止跨模型索引污染：{exc}"
+                    ) from exc
 
                 # Atomic replace within one transaction (only course chunks, preserve private user notes!)
                 cur.execute(
@@ -221,9 +242,11 @@ def sync_lesson(
                         """
                         INSERT INTO course_knowledge_chunk
                             (course_id, chapter_id, lesson_id, is_free, section_title,
-                             chunk_index, content, content_hash, embedding, tsv, updated_at)
+                             chunk_index, content, content_hash, embedding, tsv,
+                             embedding_model, chunk_version, index_version, updated_at)
                         VALUES
-                            (%s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s), NOW())
+                            (%s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s),
+                             %s, %s, %s, NOW())
                         """,
                         (
                             lesson["course_id"],
@@ -236,11 +259,16 @@ def sync_lesson(
                             content_hash,
                             vec,
                             chunk.tsv_text,
+                            embedder.model_version,
+                            embedder.chunk_version,
+                            embedder.index_version,
                         ),
                     )
 
-                cur.execute("UPDATE lessons SET content_hash = %s WHERE id = %s", (content_hash, lesson_id))
-                conn.commit()
+                cur.execute(
+                    "UPDATE lessons SET content_hash = %s, index_version = %s WHERE id = %s",
+                    (content_hash, embedder.index_version, lesson_id),
+                )
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         _update_job(job_id, "SUCCEEDED", len(chunks), elapsed_ms)
@@ -261,6 +289,8 @@ def sync_lesson(
         }
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if _delivery_conn.get() is not None:
+            raise
         _update_job(job_id, "FAILED", 0, elapsed_ms, str(exc))
         _refresh_parent_book_job(parent_job_id)
         raise
@@ -281,7 +311,6 @@ def import_book(
     """
     t0 = time.perf_counter()
     try:
-        _update_job(job_id, "PARSING")
         parsed_lessons = parse_book_to_lessons(file_path)
         if not parsed_lessons:
             raise ValueError("未从上传文档中解析出任何有效章节或小节内容")
@@ -290,8 +319,17 @@ def import_book(
         created_lessons: List[Dict[str, Any]] = []
         mode = (import_mode or "APPEND").upper()
 
-        with get_pg_conn() as conn:
+        with _job_conn() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_xact_lock(%s)", (course_id,))
+                cur.execute("""SELECT total_lessons FROM rag_ingest_jobs
+                               WHERE id=%s AND course_id=%s AND job_type='BOOK_IMPORT' FOR UPDATE""",
+                            (job_id, course_id))
+                job = cur.fetchone()
+                if not job:
+                    raise ValueError("Unknown book job")
+                if (job["total_lessons"] or 0) > 0:
+                    return {"jobId": job_id, "status": "already_imported"}
                 if mode == "REPLACE":
                     # Preserve user private notes; clean old course chunks and lessons
                     cur.execute(
@@ -364,6 +402,8 @@ def import_book(
                     fanout_events.append(
                         {
                             "event": "course.doc.updated",
+                            "msgId": f"book:{job_id}:lesson:{child_job_id}",
+                            "traceId": get_current_trace_id(),
                             "courseId": course_id,
                             "lessonId": lesson_id,
                             "jobId": child_job_id,
@@ -383,21 +423,15 @@ def import_book(
                     """,
                     (len(created_lessons), job_id),
                 )
-                conn.commit()
 
-        published = _publish_fanout_events(fanout_events)
-        if not published:
-            # Graceful fallback if RabbitMQ publish fails: run sequentially
-            for ev in fanout_events:
-                try:
-                    sync_lesson(
-                        lesson_id=ev["lessonId"],
-                        force=True,
-                        job_id=ev["jobId"],
-                        parent_job_id=job_id,
+                for event in fanout_events:
+                    cur.execute(
+                        """INSERT INTO outbox_events(event_id,exchange_name,routing_key,payload)
+                           VALUES (%s,%s,%s,%s::jsonb)
+                           ON CONFLICT (event_id) DO NOTHING""",
+                        (event["msgId"], settings.rabbit_exchange, event["event"],
+                         json.dumps(event, ensure_ascii=False)),
                     )
-                except Exception as exc:
-                    logger.warning("Fallback sync failed for lesson=%s: %s", ev["lessonId"], exc)
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         logger.info(
@@ -413,11 +447,13 @@ def import_book(
             "jobId": job_id,
             "status": "fanned_out",
             "totalLessons": len(created_lessons),
-            "mqPublished": published,
+            "dispatchStatus": "QUEUED",
             "elapsedMs": elapsed_ms,
         }
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        if _delivery_conn.get() is not None:
+            raise
         _update_job(job_id, "FAILED", 0, elapsed_ms, str(exc))
         raise
 
@@ -425,7 +461,7 @@ def import_book(
 def sync_user_note(note_id: int) -> Dict[str, Any]:
     """Ingest a user's personal note / wrong question with strict owner_user_id private isolation."""
     t0 = time.perf_counter()
-    with get_pg_conn() as conn:
+    with _job_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
@@ -441,12 +477,16 @@ def sync_user_note(note_id: int) -> Dict[str, Any]:
             note = cur.fetchone()
             if not note:
                 cur.execute("DELETE FROM user_private_chunk WHERE note_id = %s", (note_id,))
-                conn.commit()
                 return {"noteId": note_id, "status": "deleted"}
 
             label = "个人错题本" if note["note_type"] == "WRONG_QUESTION" else "个人学习笔记"
             enriched = f"【{label} | {note['course_title']} > {note['lesson_title']} > {note['title']}】\n{note['content']}"
-            vec = embedder.embed_texts([enriched])[0]
+            try:
+                vec = embedder.embed_texts([enriched])[0]
+            except EmbeddingUnavailableError as exc:
+                raise EmbeddingUnavailableError(
+                    f"向量模型不可用，已暂停私有笔记向量入库：{exc}"
+                ) from exc
             tsv_text = tokenize_for_tsv(enriched)
             c_hash = compute_content_hash(note["title"], False, note["content"])
 
@@ -458,9 +498,11 @@ def sync_user_note(note_id: int) -> Dict[str, Any]:
                 """
                 INSERT INTO user_private_chunk
                     (owner_user_id, note_id, course_id, chapter_id, lesson_id, source_type,
-                     section_title, content, content_hash, embedding, tsv, updated_at)
+                     section_title, content, content_hash, embedding, tsv,
+                     embedding_model, chunk_version, index_version, updated_at)
                 VALUES
-                    (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s), NOW())
+                    (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, to_tsvector('simple', %s),
+                     %s, %s, %s, NOW())
                 """,
                 (
                     note["user_id"],
@@ -474,10 +516,12 @@ def sync_user_note(note_id: int) -> Dict[str, Any]:
                     c_hash,
                     vec,
                     tsv_text,
+                    embedder.model_version,
+                    embedder.chunk_version,
+                    embedder.index_version,
                 ),
             )
             cur.execute("UPDATE user_study_notes SET synced = TRUE, updated_at = NOW() WHERE id = %s", (note_id,))
-            conn.commit()
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     logger.info("Synced private note_id=%s owner=%s type=%s (%dms)", note_id, note["user_id"], note["note_type"], elapsed_ms)
@@ -485,26 +529,24 @@ def sync_user_note(note_id: int) -> Dict[str, Any]:
 
 
 def delete_user_note_chunks(note_id: int) -> Dict[str, Any]:
-    with get_pg_conn() as conn:
+    with _job_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM user_private_chunk WHERE note_id = %s", (note_id,))
             deleted = cur.rowcount
-            conn.commit()
     return {"noteId": note_id, "status": "deleted", "deletedChunks": deleted}
 
 
 def delete_lesson_chunks(lesson_id: int) -> Dict[str, Any]:
-    with get_pg_conn() as conn:
+    with _job_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM course_knowledge_chunk WHERE lesson_id = %s", (lesson_id,))
             deleted = cur.rowcount
-            conn.commit()
     return {"lessonId": lesson_id, "status": "deleted", "deletedChunks": deleted}
 
 
 def sync_all_lessons(force: bool = False) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    with get_pg_conn() as conn:
+    with _job_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM lessons ORDER BY course_id, chapter_id, lesson_order")
             lesson_ids = [row["id"] for row in cur.fetchall()]

@@ -1,8 +1,11 @@
 package com.zhiyuan.controller;
 
+import com.zhiyuan.dto.CourseDtos.CreateCourseRequest;
+import com.zhiyuan.dto.CourseDtos.UpdateLessonRequest;
 import com.zhiyuan.entity.Lesson;
-import com.zhiyuan.entity.RagIngestJob;
 import com.zhiyuan.service.CourseService;
+import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
@@ -32,12 +35,9 @@ public class AdminLessonController {
     @PutMapping("/lessons/{lessonId}")
     public Map<String, Object> updateLesson(
             @PathVariable Long lessonId,
-            @RequestBody Map<String, Object> body
+            @Valid @RequestBody UpdateLessonRequest body
     ) {
-        String title = body.get("title") != null ? String.valueOf(body.get("title")) : null;
-        Boolean isFree = body.get("isFree") != null ? Boolean.valueOf(String.valueOf(body.get("isFree"))) : null;
-        String markdownContent = body.get("markdownContent") != null ? String.valueOf(body.get("markdownContent")) : null;
-        return courseService.updateLessonAndPublishSync(lessonId, title, isFree, markdownContent);
+        return courseService.updateLessonAndPublishSync(lessonId, body.title(), body.isFree(), body.markdownContent());
     }
 
     @PostMapping("/lessons/{lessonId}/upload")
@@ -54,15 +54,14 @@ public class AdminLessonController {
     }
 
     @PostMapping("/courses")
-    public Map<String, Object> createCourse(@RequestBody Map<String, Object> body) {
-        String title = body.get("title") != null ? String.valueOf(body.get("title")) : null;
-        String subtitle = body.get("subtitle") != null ? String.valueOf(body.get("subtitle")) : "";
-        Boolean isFree = body.get("isFree") != null ? Boolean.valueOf(String.valueOf(body.get("isFree"))) : false;
-        Integer priceCents = 0;
-        if (body.get("priceCents") != null && !String.valueOf(body.get("priceCents")).isBlank()) {
-            priceCents = Integer.valueOf(String.valueOf(body.get("priceCents")));
-        }
-        return courseService.createCourse(title, subtitle, isFree, priceCents);
+    @ResponseStatus(HttpStatus.CREATED)
+    public Map<String, Object> createCourse(@Valid @RequestBody CreateCourseRequest body) {
+        return courseService.createCourse(
+                body.title(),
+                body.subtitle() != null ? body.subtitle() : "",
+                Boolean.TRUE.equals(body.isFree()),
+                body.priceCents() != null ? body.priceCents() : 0
+        );
     }
 
     @PostMapping("/courses/{courseId}/import-book")
